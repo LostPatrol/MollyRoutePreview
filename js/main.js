@@ -1,10 +1,11 @@
 // Show the untraversed stock Molly route during drop-pod extraction.
 import { add, continuation, geometry, isVector, remaining } from "./geometry.js";
-import { call, makePresentation, name, spawnPreview } from "./presentation.js";
+import { asset, call, makePresentation, name, spawnRouteActor } from "./presentation.js";
 
-// Discovery can run slower than the visible leading edge.
-const idleInterval = 750;
-const activeInterval = 175;
+// Only extraction needs to follow the visible leading edge.
+const outsideMissionInterval = 2000;
+const idleInterval = 1000;
+const activeInterval = 250;
 // Leave startup clear before falling back on live controller discovery.
 const startupDelay = 12000;
 // UE4.27 movement state for an accepted path being traversed.
@@ -17,28 +18,37 @@ const extractionClass = /^BP_DropPod_Escape(?:_[A-Za-z0-9]+)*_C\s/;
 const missionLevel = "LVL_Procedural:PersistentLevel.";
 // Wait for a playable map before discovery starts. Later seamless travel may bypass this hook.
 const playableMap = /(?:^|[/\\.])(LVL_SpaceRig|LVL_Procedural)(?:\.\1)?(?:[?#]|$)/i;
+// Keep one replicated property comfortably within UE4's partial bunch limit.
+const maxNetworkPoints = 800;
+// The host-only actor forwards an entire route at once through UE property replication.
+const relayClass = "BP_RouteSync";
+// Reuse the empty result to skip unnecessary scanner redraws.
+const emptyRoute = { near: [], far: [] };
 
 let active = null;
+let game = null;
+let statics = null;
 let lastError = "";
-let nextUpdate = 0;
-let monitoring = false;
+let timer;
 let coarseUnavailableLogged = false;
 
 /** Identify the live mission and, during extraction, its escape transport. */
 function mission() {
   // The local player tracks the current controller through seamless travel.
-  const game = (FindAllOf("FSDGameInstance") ?? []).find(item => name(item).includes("GameEngine"));
+  if (!name(game).includes("GameEngine")) {
+    game = (FindAllOf("FSDGameInstance") ?? []).find(item => name(item).includes("GameEngine"));
+  }
   const localPlayer = game && GetProperty(game, "LocalPlayers")?.[0];
   const player = name(localPlayer) ? GetProperty(localPlayer, "PlayerController") : null;
   const playerName = name(player);
   if (!playerName) return null;
   if (!playerName.includes(missionLevel)) return { stateName: "" };
-  const statics = StaticFindObject("/Script/Engine.Default__GameplayStatics");
+  statics ??= StaticFindObject("/Script/Engine.Default__GameplayStatics");
   const state = call(statics, "GetGameState", player);
   const stateName = name(state);
   if (!stateName.includes(missionLevel)) return null;
   const podName = name(GetProperty(state, "EscapePod"));
-  return { player, statics, stateName, stateAddress: state.GetAddress(), podName: extractionClass.test(podName) ? podName : "" };
+  return { player, stateName, stateAddress: state.GetAddress(), podName: extractionClass.test(podName) ? podName : "" };
 }
 
 /** Read a changed coarse route once and splice it after the current precise window. */
@@ -58,31 +68,85 @@ function readContinuation(preview, points) {
 function readRoute(preview) {
   const { bridge, molly } = preview;
   call(bridge, "ReadMollyRoute");
-  if (!coarseUnavailableLogged && GetProperty(bridge, "CoarseStatus") === -1) {
+  if (preview.authority && !coarseUnavailableLogged && GetProperty(bridge, "CoarseStatus") === -1) {
     coarseUnavailableLogged = true;
     print("[MollyRoutePreview] Coarse path unavailable on this build. Current path preview is still active.");
   }
-  const empty = { near: [], far: [] };
   const count = GetProperty(bridge, "RouteCount");
   const state = GetProperty(bridge, "RouteState");
   if (state < 0) throw new Error("Could not read the reflected Molly path");
-  if (state !== moving || count < 1 || count > 16) return empty;
+  if (state !== moving || count < 1 || count > 16) return emptyRoute;
   const base = GetProperty(bridge, "RouteBase");
-  if (!isVector(base)) return empty;
+  if (!isVector(base)) return emptyRoute;
   const points = [];
   for (let index = 0; index < count; index++) {
     const offset = GetProperty(bridge, "RouteOffset" + index);
-    if (!isVector(offset)) return empty;
+    if (!isVector(offset)) return emptyRoute;
     points.push(add(base, offset));
   }
   const index = GetProperty(bridge, "RouteIndex");
   return { near: remaining(points, CallFunction(molly, "K2_GetActorLocation"), index), far: readContinuation(preview, points) };
 }
 
+/** Pack both layers together in centimeters, preserving the destination on exceptionally long paths. */
+function encodeRoute({near, far}) {
+  const pack = points => points.map(({X, Y, Z}) => [Math.round(X), Math.round(Y), Math.round(Z)]);
+  const reduced = far.length <= maxNetworkPoints ? far : Array.from({length: maxNetworkPoints},
+    (_, index) => far[Math.round(index * (far.length - 1) / (maxNetworkPoints - 1))]);
+  return JSON.stringify([pack(near), pack(reduced)]);
+}
+
+/** Decode a host snapshot that has already arrived as one replicated string. */
+function decodeRoute(payload) {
+  const [near, far] = JSON.parse(payload);
+  if (!Array.isArray(near) || !Array.isArray(far) || near.length > 16 || far.length > maxNetworkPoints) return null;
+  const unpack = points => points.map(([X, Y, Z]) => ({X, Y, Z}));
+  const route = {near: unpack(near), far: unpack(far)};
+  return route.near.every(isVector) && route.far.every(isVector) ? route : null;
+}
+
+/** Use the host's matched near/far snapshot, with local precise preview when no relay is present. */
+function currentRoute(preview, player) {
+  if (!preview.authority) {
+    if (!name(preview.relay)) {
+      preview.relay = call(statics, "GetActorOfClass", player, asset(relayClass, "BlueprintGeneratedClass"));
+      preview.networkPayload = "";
+    }
+    if (name(preview.relay)) {
+      const payload = call(preview.relay, "GetRouteSnapshot");
+      if (typeof payload === "string" && payload) {
+        if (payload !== preview.networkPayload) {
+          try { preview.networkRoute = decodeRoute(payload); }
+          catch { preview.networkRoute = null; }
+          preview.networkPayload = payload;
+          if (preview.networkRoute && !preview.received) {
+            preview.received = true;
+            print("[MollyRoutePreview] Using the host's scanner route");
+          }
+        }
+        if (preview.networkRoute) return preview.networkRoute;
+      }
+    }
+  }
+  const route = readRoute(preview);
+  if (preview.authority && name(preview.relay)) {
+    const payload = encodeRoute(route);
+    if (payload !== preview.networkPayload) {
+      call(preview.relay, "SetRouteSnapshot", payload);
+      preview.networkPayload = payload;
+    }
+  }
+  return route;
+}
+
 /** Retire the local preview while its world is still active. */
 function clear() {
   const previous = active;
   active = null;
+  if (previous?.authority && name(previous.relay)) {
+    try { call(previous.relay, "K2_DestroyActor"); }
+    catch (error) { print("[MollyRoutePreview] Could not retire the network preview: " + String(error)); }
+  }
   if (!previous?.bridge || name(previous.bridge) !== previous.bridgeName) return;
   try {
     previous.presentation.detach();
@@ -94,25 +158,25 @@ function clear() {
 /** Poll the local game state and publish one complete geometry snapshot. */
 function update() {
   const peer = mission();
-  if (!peer) return;
+  if (!peer) return outsideMissionInterval;
   // World teardown retires the actor and components in the outgoing world.
   if (!peer.stateName) {
     active = null;
-    return;
+    return outsideMissionInterval;
   }
   if (active && (active.stateAddress !== peer.stateAddress || active.stateName !== peer.stateName)) active = null;
   if (active && (active.podName !== peer.podName || (!active.finished &&
     (name(active.molly) !== active.mollyName || name(active.bridge) !== active.bridgeName)))) clear();
-  if (!peer.podName || active?.finished) return;
+  if (!peer.podName || active?.finished) return idleInterval;
 
   let molly = active?.molly;
   if (!molly) {
     const cls = StaticFindObject(mollyClass);
-    if (!name(cls)) return;
-    molly = call(peer.statics, "GetActorOfClass", peer.player, cls);
+    if (!name(cls)) return idleInterval;
+    molly = call(statics, "GetActorOfClass", peer.player, cls);
   }
   const mollyName = name(molly);
-  if (!mollyName) return;
+  if (!mollyName) return idleInterval;
   if (name(call(molly, "GetAttachParentActor")) === peer.podName) {
     try {
       clear();
@@ -120,14 +184,17 @@ function update() {
       // Keep only the completed extraction's identity until the next pod or world.
       active = { stateAddress: peer.stateAddress, stateName: peer.stateName, podName: peer.podName, finished: true };
     }
-    return;
+    return idleInterval;
   }
   if (!active) {
-    const bridge = spawnPreview(peer.player);
+    const system = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary");
+    const authority = call(system, "IsServer", peer.player);
+    const bridge = spawnRouteActor(peer.player, "BP_RoutePreview");
     try {
       SetProperty(bridge, "SourceMolly", molly);
       SetProperty(bridge, "RouteState", -3);
-      active = { bridge, bridgeName: name(bridge), molly, mollyName, podName: peer.podName,
+      SetProperty(bridge, "CaptureCoarse", authority ? 1 : 0);
+      active = { bridge, bridgeName: name(bridge), authority, molly, mollyName, podName: peer.podName,
         stateName: peer.stateName, stateAddress: peer.stateAddress, presentation: makePresentation(bridge),
         coarseRevision: -1, coarsePoints: [], coarseJoin: 0, sawRoute: false };
       print("[MollyRoutePreview] Extraction preview initialized");
@@ -135,47 +202,57 @@ function update() {
       if (name(bridge)) call(bridge, "K2_DestroyActor");
       throw error;
     }
+    if (authority && !call(system, "IsStandalone", peer.player)) {
+      try { active.relay = spawnRouteActor(peer.player, relayClass); }
+      catch (error) { print("[MollyRoutePreview] Could not start the network preview: " + String(error)); }
+    }
   }
-  const route = readRoute(active);
+  const route = currentRoute(active, peer.player);
   if (route.near.length >= 2 && !active.sawRoute) {
     active.sawRoute = true;
     print("[MollyRoutePreview] Received a moving route");
   }
   if (route.near.length < 2) active.presentation.prepare();
-  active.presentation.render(geometry(route.near, route.far));
+  if (route !== active.renderedRoute) {
+    active.presentation.render(geometry(route.near, route.far));
+    active.renderedRoute = route;
+  }
+  return activeInterval;
 }
 
 /** Keep errors local to the preview and retry safely when the required objects return. */
 function tick() {
-  if (Date.now() < nextUpdate) return;
+  let delay = idleInterval;
   try {
-    update();
+    delay = update();
     lastError = "";
   } catch (error) {
     const message = String(error);
     if (message !== lastError) print("[MollyRoutePreview] " + message);
     lastError = message;
   }
-  nextUpdate = Date.now() + (active?.bridge && !lastError ? 0 : idleInterval);
+  timer = setTimeout(runTick, delay);
 }
 
-/** Start one discovery timer, even if map notifications are unavailable or missed. */
-function startMonitoring() {
-  if (monitoring) return;
-  setInterval(() => {
+/** Run one discovery pass and let it schedule the next world-specific interval. */
+function runTick() {
+  try {
     if (typeof __withExecBudget === "function") __withExecBudget(1500, tick);
     else tick();
-  }, activeInterval);
-  monitoring = true;
-  print("[MollyRoutePreview] Monitoring for extraction");
+  } catch (error) {
+    print("[MollyRoutePreview] Preview timer: " + String(error));
+    timer = setTimeout(runTick, idleInterval);
+  }
 }
 
 /** Start discovery as soon as a playable map is reported. */
 function mapLoaded(event) {
-  if (!event.error && playableMap.test(event.map)) startMonitoring();
+  if (event.error || !playableMap.test(event.map)) return;
+  clearTimeout(timer);
+  timer = setTimeout(runTick, 0);
 }
 
-setTimeout(startMonitoring, startupDelay);
+timer = setTimeout(runTick, startupDelay);
 if (typeof RegisterLoadMapPostHook === "function") {
   try { RegisterLoadMapPostHook(mapLoaded); } catch (error) {
     print("[MollyRoutePreview] LoadMap hook unavailable: " + String(error));

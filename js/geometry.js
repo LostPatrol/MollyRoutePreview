@@ -1,11 +1,4 @@
-// Build the same remaining route for the scanner and the cave arrows.
-
-// Distance between cave arrows, measured in centimeters along each segment.
-const arrowSpacing = 300;
-// Keep an arrow off Molly's body as she crosses it.
-const minimumLead = 95;
-// Leave room for the roughly 52 cm marker in a short remaining path.
-const minimumArrowSpan = 55;
+// Build the remaining solid and dashed routes for the Terrain Scanner.
 // Ignore coincident waypoints and very small path segments.
 const minimumSegment = 2;
 // Clamp smooth tangents around bends to avoid drawing shortcuts through rock.
@@ -152,19 +145,13 @@ function dashed(points) {
   return dashes;
 }
 
-/** Return curve pieces and world-space directional arrows. */
+/** Return curve pieces and separated dashes for the two scanner layers. */
 export function geometry(points, coarse = []) {
   const strips = [];
-  const arrows = [];
-  const spans = points.slice(1).map((point, index) => length(subtract(point, points[index])));
-  const total = spans.reduce((sum, span) => sum + (span >= minimumSegment ? span : 0), 0);
-  let lead = 0;
-  let nextArrow = total >= minimumArrowSpan ? Math.min(minimumLead, total / 2) : Infinity;
-  for (let index = 0; index < spans.length; index++) {
+  for (let index = 0; index + 1 < points.length; index++) {
     const start = points[index];
     const end = points[index + 1];
-    const delta = subtract(end, start);
-    const span = spans[index];
+    const span = length(subtract(end, start));
     if (span < minimumSegment) continue;
     const startTangent = tangent(points[index - 1], start, end, span);
     const endTangent = scale(tangent(points[index + 2], end, start, span), -1);
@@ -176,15 +163,6 @@ export function geometry(points, coarse = []) {
       if (distance >= 1) strips.push({ location: previous, rotation: orientation(direction), length: distance });
       previous = next;
     }
-    if (nextArrow <= lead + span) {
-      const rotation = orientation(delta);
-      while (nextArrow <= lead + span) {
-        const phase = (nextArrow - lead) / span;
-        arrows.push({ location: add(start, scale(delta, phase)), rotation });
-        nextArrow += arrowSpacing;
-      }
-    }
-    lead += span;
   }
-  return { strips, dashes: dashed(coarse), arrows };
+  return { strips, dashes: dashed(coarse) };
 }

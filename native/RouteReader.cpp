@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <string>
 #include "CoarseRoute.h"
 
@@ -71,6 +72,8 @@ uint64_t readFunctionName = 0;
 uint64_t bridgeClassName = 0;
 uint64_t bridgePackageName = 0;
 uint64_t endPlayName = 0;
+// Delay optional game bindings until a host actually needs a coarse route.
+std::once_flag coarseStart;
 
 // Find a named loader export. Game addresses and field offsets come from reflection.
 template<typename T>
@@ -145,6 +148,13 @@ void PublishCoarse(void* Bridge, void* Movement)
 {
     int* Status = Value<int>(Bridge, L"CoarseStatus");
     if (!Status) return;
+    const int* Capture = Value<int>(Bridge, L"CaptureCoarse");
+    if (!Capture || !*Capture || !api.reallocate)
+    {
+        *Status = -1;
+        return;
+    }
+    if (Movement) std::call_once(coarseStart, route::InstallCoarseHooks);
     *Status = route::CoarseStatus();
     if (*Status != 1) return;
     route::WatchMovement(Bridge, Movement);
@@ -234,8 +244,8 @@ extern "C" __declspec(dllexport) void ue4ssl_mod_on_unreal_init_v1(void*) noexce
             bridgePackageName = InternName(L"/Game/MollyRoutePreview/BP_RoutePreview");
             endPlayName = InternName(L"ReceiveEndPlay");
             if (readFunctionName && bridgeClassName && bridgePackageName) callbackId = api.registerPost(OnEvent, {});
-            if (callbackId && Resolve(api.reallocate, GetModuleHandleW(L"UE4SSL.dll"),
-                "?Realloc@FMemory@Unreal@RC@@SAPEAXPEAX_KI@Z")) route::InstallCoarseHooks();
+            if (callbackId) Resolve(api.reallocate, GetModuleHandleW(L"UE4SSL.dll"),
+                "?Realloc@FMemory@Unreal@RC@@SAPEAXPEAX_KI@Z");
         }
         if (!callbackId) OutputDebugStringW(L"Molly Route Preview: UE4SS Lite callback unavailable.\n");
     }

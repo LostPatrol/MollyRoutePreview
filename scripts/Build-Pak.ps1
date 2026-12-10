@@ -32,8 +32,9 @@ Invoke-Stage $editor 'cook' ($common + @('-run=Cook','-TargetPlatform=WindowsNoE
     "-OutputDir=$run/Cooked",'-NoDefaultMaps','-NoGameAlwaysCook','-unversioned',"-abslog=$run/cook-engine.log"))
 $cooked = Join-Path $run 'Cooked/FSD'
 $response = Join-Path $run 'pak-response.txt'
-$files = @(Get-ChildItem -LiteralPath "$cooked/Content/MollyRoutePreview" -File | Sort-Object Name)
-if (@($files | Where-Object Extension -eq '.uasset').Count -ne 5) { throw 'Expected five cooked route packages.' }
+$owned = 'BP_RoutePreview','BP_RouteSync','M_RouteScanner','SM_RouteStrip'
+$files = @(Get-ChildItem -LiteralPath "$cooked/Content/MollyRoutePreview" -File | Where-Object BaseName -in $owned | Sort-Object Name)
+if (@($files | Where-Object Extension -eq '.uasset').Count -ne $owned.Count) { throw 'Missing a cooked scanner route package.' }
 if (Get-ChildItem -LiteralPath "$cooked/Content" -Filter 'ShaderArchive-FSD-*.ushaderbytecode' -File) {
     throw 'The cooker emitted a project-wide material shader library. Check the inline shader packaging configuration.'
 }

@@ -15,24 +15,25 @@ namespace route
 {
 namespace
 {
-// These Submit, Execute, Refine and Receive prefixes and request layouts match on both builds.
-constexpr unsigned char EntryPrefixes[][16]{
-    {0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57},
-    {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x40,0x48,0x8b,0xd9,0x48,0x8d,0x41},
-    {0x48,0x8b,0xc4,0x48,0x89,0x58,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56},
-    {0x40,0x55,0x53,0x56,0x57,0x48,0x8d,0xac,0x24,0x58,0xff,0xff,0xff,0x48,0x81,0xec},
-};
+// The four observed functions are ordered Submit, Execute, Refine and Receive.
+constexpr std::array<std::size_t, 4> EntrySizes{125, 107, 5390, 90};
 struct Profile
 {
     const char* build;
-    std::array<std::uintptr_t, std::size(EntryPrefixes)> entries;
+    std::array<std::uintptr_t, EntrySizes.size()> entries;
+    std::array<std::uint64_t, EntrySizes.size()> bodyHashes;
     std::uintptr_t cellSize;
 };
-// Reviewed function and cell-size RVAs for each supported Steam image.
+// Exact FNV-1a hashes cover the x64 unwind spans from each reviewed Steam image.
 constexpr Profile Profiles[]{
-    {"27284476", {0x019acaf0, 0x019a5700, 0x03efc290, 0x019a2b80}, 0x06192ac0},
-    {"27111607", {0x019ab340, 0x019a3f40, 0x03ef7f10, 0x019a13c0}, 0x0618d840},
+    {"27284476", {0x019acaf0, 0x019a5700, 0x03efc290, 0x019a2b80},
+        {0x2407e0656ea4946bull, 0x14d8ad669c66041eull, 0xcdba451505bc413eull, 0x9740d7cb733c4189ull}, 0x06192ac0},
+    {"27111607", {0x019ab340, 0x019a3f40, 0x03ef7f10, 0x019a13c0},
+        {0x3313186a93680114ull, 0x6eefb5a342bf6b94ull, 0xdd7ee5ab65b9187aull, 0x9740d7cb733c4189ull}, 0x0618d840},
 };
+// FNV-1a 64-bit constants used by the offline span inspector.
+constexpr std::uint64_t HashBasis = 14695981039346656037ull;
+constexpr std::uint64_t HashPrime = 1099511628211ull;
 // Stock world units per coarse cell and secondary movement listener base.
 constexpr float ExpectedCellSize = 200.f;
 constexpr std::uintptr_t Listener = 0x138;
@@ -81,7 +82,7 @@ struct Search { void* context = nullptr; const void* target = nullptr; };
 thread_local Search* currentSearch = nullptr;
 
 // Keep the originals alive for calls already in flight at loader shutdown.
-std::array<void*, std::size(EntryPrefixes)> hookTargets{};
+std::array<void*, EntrySizes.size()> hookTargets{};
 std::atomic<int> hookStatus{-1};
 // The matching profile supplies the stock cell scale before the hooks are enabled.
 float coarseVoxelSize = 0.f;
@@ -218,7 +219,16 @@ void OnReceive(void* listener, void* request)
     }
 }
 
-// Select a complete native profile only when every entry and the stock scale match.
+// Check a complete reviewed function body, including its call operands.
+bool MatchesBody(const unsigned char* image, std::size_t size, std::uintptr_t entry, std::size_t length, std::uint64_t expected)
+{
+    if (entry >= size || length > size - entry) return false;
+    std::uint64_t hash = HashBasis;
+    for (std::size_t index = 0; index < length; ++index) hash = (hash ^ image[entry + index]) * HashPrime;
+    return hash == expected;
+}
+
+// Select a complete native profile only when every audited body and the stock scale match.
 const Profile* FindProfile(const unsigned char* image, std::size_t size)
 {
     for (const auto& profile : Profiles)
@@ -228,8 +238,7 @@ const Profile* FindProfile(const unsigned char* image, std::size_t size)
         std::size_t index = 0;
         for (; index < profile.entries.size(); ++index)
         {
-            const auto& prefix = EntryPrefixes[index];
-            if (std::memcmp(image + profile.entries[index], prefix, sizeof(prefix)) != 0) break;
+            if (!MatchesBody(image, size, profile.entries[index], EntrySizes[index], profile.bodyHashes[index])) break;
         }
         if (index == profile.entries.size()) return &profile;
     }
@@ -309,6 +318,7 @@ void WatchMovement(void* bridge, void* movement)
 // Ignore EndPlay from any actor other than the currently watched bridge.
 void ForgetBridge(void* bridge)
 {
+    if (!watchedMovement.load(std::memory_order_acquire)) return;
     std::lock_guard lock(routeMutex);
     if (bridge == watchedBridge) ResetWatch(nullptr, nullptr);
 }

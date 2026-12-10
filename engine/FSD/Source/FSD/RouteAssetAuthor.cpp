@@ -7,6 +7,10 @@
 #include "GameFramework/Actor.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
+#include "K2Node_VariableGet.h"
+#include "K2Node_VariableSet.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Misc/PackageName.h"
@@ -21,7 +25,7 @@ namespace
 constexpr TCHAR Root[] = TEXT("/Game/MollyRoutePreview/");
 // The stock path snapshot has room for sixteen reflected offsets.
 constexpr int32 PointCapacity = 16;
-// Both meshes use centimeters and point along positive X.
+// The strip uses centimeters and points along positive X.
 constexpr float NominalLength = 100.0f;
 // Keep the scanner line thick enough to resolve at the map's default zoom.
 constexpr float StripHalfWidth = 18.0f;
@@ -42,30 +46,21 @@ bool Save(UObject* Asset)
     return UPackage::SavePackage(Package, Asset, RF_Public | RF_Standalone, *Path, GError);
 }
 
-// Match the scanner's BaseColor capture while keeping cave arrows emissive.
-UMaterial* MakeMaterial(const TCHAR* Name, bool Scanner)
+// Match the scanner's BaseColor capture.
+UMaterial* MakeMaterial(const TCHAR* Name)
 {
     auto* Material = NewObject<UMaterial>(MakePackage(Name), Name, RF_Public | RF_Standalone);
     Material->TwoSided = true;
     auto* Color = NewObject<UMaterialExpressionConstant3Vector>(Material);
     Material->Expressions.Add(Color);
-    if (Scanner)
-    {
-        Material->SetShadingModel(MSM_DefaultLit);
-        Color->Constant = FLinearColor(0.025f, 0.85f, 1.0f);
-        Material->BaseColor.Expression = Color;
-    }
-    else
-    {
-        Material->SetShadingModel(MSM_Unlit);
-        Color->Constant = FLinearColor(0.04f, 1.20f, 1.65f);
-        Material->EmissiveColor.Expression = Color;
-    }
+    Material->SetShadingModel(MSM_DefaultLit);
+    Color->Constant = FLinearColor(0.025f, 0.85f, 1.0f);
+    Material->BaseColor.Expression = Color;
     Material->PostEditChange();
     return Material;
 }
 
-// Extrude a convex polygon into a thin prism. The arrow uses two prisms.
+// Extrude a convex polygon into a thin prism.
 void AddPrism(FMeshDescription& Mesh, FPolygonGroupID Group, TArrayView<const FVector2D> Shape, float HalfHeight)
 {
     FStaticMeshAttributes Attr(Mesh);
@@ -103,8 +98,8 @@ void AddPrism(FMeshDescription& Mesh, FPolygonGroupID Group, TArrayView<const FV
     }
 }
 
-// Build either a scanner strip or a lightweight solid arrow.
-UStaticMesh* MakeMesh(const TCHAR* Name, UMaterial* Material, bool Arrow)
+// Build the scanner's capture-only strip mesh.
+UStaticMesh* MakeMesh(const TCHAR* Name, UMaterial* Material)
 {
     auto* Asset = NewObject<UStaticMesh>(MakePackage(Name), Name, RF_Public | RF_Standalone);
     FMeshDescription Mesh;
@@ -114,19 +109,9 @@ UStaticMesh* MakeMesh(const TCHAR* Name, UMaterial* Material, bool Arrow)
     const FName Slot(TEXT("Route"));
     Attr.GetPolygonGroupMaterialSlotNames()[Group] = Slot;
     Asset->GetStaticMaterials().Add(FStaticMaterial(Material, Slot, Slot));
-    if (Arrow)
-    {
-        const FVector2D Shaft[] = {{-46.f,-4.f}, {8.f,-4.f}, {8.f,4.f}, {-46.f,4.f}};
-        const FVector2D Head[] = {{8.f,-15.f}, {NominalLength / 2.f,0.f}, {8.f,15.f}};
-        AddPrism(Mesh, Group, MakeArrayView(Shaft), 2.f);
-        AddPrism(Mesh, Group, MakeArrayView(Head), 2.f);
-    }
-    else
-    {
-        const FVector2D Strip[] = {{0.f,-StripHalfWidth}, {NominalLength,-StripHalfWidth},
-            {NominalLength,StripHalfWidth}, {0.f,StripHalfWidth}};
-        AddPrism(Mesh, Group, MakeArrayView(Strip), StripHalfHeight);
-    }
+    const FVector2D Strip[] = {{0.f,-StripHalfWidth}, {NominalLength,-StripHalfWidth},
+        {NominalLength,StripHalfWidth}, {0.f,StripHalfWidth}};
+    AddPrism(Mesh, Group, MakeArrayView(Strip), StripHalfHeight);
     UStaticMesh::FBuildMeshDescriptionsParams Params;
     Params.bBuildSimpleCollision = false;
     const TArray<const FMeshDescription*> LodMeshes{&Mesh};
@@ -146,7 +131,7 @@ UBlueprint* MakeBridge()
     FEdGraphPinType IntType;
     IntType.PinCategory = UEdGraphSchema_K2::PC_Int;
     for (const auto* Field : {TEXT("RouteCount"), TEXT("RouteIndex"), TEXT("RouteState"), TEXT("CoarseStatus"),
-            TEXT("CoarseRevision"), TEXT("CoarseJoinIndex")})
+            TEXT("CoarseRevision"), TEXT("CoarseJoinIndex"), TEXT("CaptureCoarse")})
     {
         FBlueprintEditorUtils::AddMemberVariable(BP, Field, IntType);
     }
@@ -167,16 +152,70 @@ UBlueprint* MakeBridge()
     return BP->Status == BS_Error ? nullptr : BP;
 }
 
+// Add a simple function graph that the loader can dispatch on the game thread.
+UEdGraph* RelayFunction(UBlueprint* BP, FName Name)
+{
+    auto* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, Name, UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+    FBlueprintEditorUtils::AddFunctionGraph<UFunction>(BP, Graph, true, nullptr);
+    return Graph;
 }
 
-// Produce the owned meshes, materials, and reflected route bridge.
+// Replicate one complete snapshot so the solid and dashed sections share a revision.
+UBlueprint* MakeRelay()
+{
+    const FName Name(TEXT("BP_RouteSync"));
+    const FName Field(TEXT("Snapshot"));
+    auto* BP = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), MakePackage(*Name.ToString()), Name,
+        BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+    FEdGraphPinType String;
+    String.PinCategory = UEdGraphSchema_K2::PC_String;
+    if (!FBlueprintEditorUtils::AddMemberVariable(BP, Field, String)) return nullptr;
+    BP->NewVariables.Last().PropertyFlags |= CPF_Net;
+    FKismetEditorUtilities::CompileBlueprint(BP);
+
+    auto* Write = RelayFunction(BP, TEXT("SetRouteSnapshot"));
+    TArray<UK2Node_FunctionEntry*> Entries;
+    Write->GetNodesOfClass(Entries);
+    auto* WriteEntry = Entries[0];
+    auto* Value = WriteEntry->CreateUserDefinedPin(TEXT("Payload"), String, EGPD_Output);
+    FGraphNodeCreator<UK2Node_VariableSet> SetterCreator(*Write);
+    auto* Setter = SetterCreator.CreateNode();
+    Setter->VariableReference.SetSelfMember(Field);
+    SetterCreator.Finalize();
+    WriteEntry->FindPinChecked(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(Setter->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+    Value->MakeLinkTo(Setter->FindPinChecked(Field));
+
+    auto* Read = RelayFunction(BP, TEXT("GetRouteSnapshot"));
+    Entries.Reset();
+    Read->GetNodesOfClass(Entries);
+    auto* Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entries[0]);
+    auto* Returned = Result->CreateUserDefinedPin(UEdGraphSchema_K2::PN_ReturnValue, String, EGPD_Input);
+    FGraphNodeCreator<UK2Node_VariableGet> GetterCreator(*Read);
+    auto* Getter = GetterCreator.CreateNode();
+    Getter->VariableReference.SetSelfMember(Field);
+    GetterCreator.Finalize();
+    Getter->FindPinChecked(Field)->MakeLinkTo(Returned);
+
+    FKismetEditorUtilities::CompileBlueprint(BP);
+    if (BP->Status == BS_Error) return nullptr;
+    auto* Defaults = CastChecked<AActor>(BP->GeneratedClass->GetDefaultObject());
+    Defaults->SetReplicates(true);
+    Defaults->bAlwaysRelevant = true;
+    // Publish at most one snapshot per application update, with time for NetDriver scheduling.
+    Defaults->NetUpdateFrequency = 5.f;
+    Defaults->MinNetUpdateFrequency = 2.f;
+    const auto* Snapshot = FindFProperty<FStrProperty>(BP->GeneratedClass, Field);
+    return Defaults->GetIsReplicated() && Snapshot && Snapshot->HasAnyPropertyFlags(CPF_Net) ? BP : nullptr;
+}
+
+}
+
+// Produce the scanner strip and the local and replicated route actors.
 int32 URouteAssetAuthorCommandlet::Main(const FString&)
 {
-    auto* ArrowMaterial = MakeMaterial(TEXT("M_Route"), false);
-    auto* ScannerMaterial = MakeMaterial(TEXT("M_RouteScanner"), true);
-    auto* Strip = MakeMesh(TEXT("SM_RouteStrip"), ScannerMaterial, false);
-    auto* Arrow = MakeMesh(TEXT("SM_RouteArrow"), ArrowMaterial, true);
+    auto* ScannerMaterial = MakeMaterial(TEXT("M_RouteScanner"));
+    auto* Strip = MakeMesh(TEXT("SM_RouteStrip"), ScannerMaterial);
     auto* Bridge = MakeBridge();
-    return Strip && Arrow && Bridge && Save(ArrowMaterial) && Save(ScannerMaterial) &&
-        Save(Strip) && Save(Arrow) && Save(Bridge) ? 0 : 1;
+    auto* Relay = MakeRelay();
+    return Strip && Bridge && Relay && Save(ScannerMaterial) && Save(Strip) && Save(Bridge) && Save(Relay) ? 0 : 1;
 }
