@@ -28,7 +28,7 @@ export function call(object, method, ...args) {
   return __umgDispatchSync(object, method, ...args);
 }
 
-/** Load an owned asset through the loaded Pak's registry entry. */
+/** Load an owned asset from its explicit object path, even without a registry entry. */
 function asset(shortName, type) {
   const pkg = "/Game/MollyRoutePreview/" + shortName;
   const objectName = type === "BlueprintGeneratedClass" ? shortName + "_C" : shortName;

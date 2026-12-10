@@ -31,17 +31,14 @@ Invoke-Stage $editor 'author' ($common + @('-run=RouteAssetAuthor',"-abslog=$run
 Invoke-Stage $editor 'cook' ($common + @('-run=Cook','-TargetPlatform=WindowsNoEditor',"-CookDir=$build/Content/MollyRoutePreview",
     "-OutputDir=$run/Cooked",'-NoDefaultMaps','-NoGameAlwaysCook','-unversioned',"-abslog=$run/cook-engine.log"))
 $cooked = Join-Path $run 'Cooked/FSD'
-$registry = Join-Path $run 'AssetRegistry.bin'
-Invoke-Stage $editor 'registry' ($common + @('-run=RouteAssetAuthor',"-RegistryInput=$cooked/AssetRegistry.bin",
-    "-RegistryOutput=$registry","-abslog=$run/registry-engine.log"))
 $response = Join-Path $run 'pak-response.txt'
 $files = @(Get-ChildItem -LiteralPath "$cooked/Content/MollyRoutePreview" -File | Sort-Object Name)
 if (@($files | Where-Object Extension -eq '.uasset').Count -ne 4) { throw 'Expected four cooked route packages.' }
 if (Get-ChildItem -LiteralPath "$cooked/Content" -Filter 'ShaderArchive-FSD-*.ushaderbytecode' -File) {
     throw 'The cooker emitted a project-wide material shader library. Check the inline shader packaging configuration.'
 }
-$lines = @('"{0}" "../../../FSD/AssetRegistry.bin"' -f $registry)
-$lines += $files | ForEach-Object { '"{0}" "../../../FSD/Content/MollyRoutePreview/{1}"' -f $_.FullName,$_.Name }
+# Package only owned assets so the Pak cannot shadow the game's shared AssetRegistry.bin.
+$lines = $files | ForEach-Object { '"{0}" "../../../FSD/Content/MollyRoutePreview/{1}"' -f $_.FullName,$_.Name }
 $lines | Set-Content -LiteralPath $response -Encoding utf8NoBOM
 $pak = Join-Path $run 'MollyRoutePreview_P.pak'
 Invoke-Stage $unrealPak 'pack' @($pak,"-Create=$response",'-abslog=NUL')

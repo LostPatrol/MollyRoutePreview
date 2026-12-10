@@ -19,8 +19,10 @@ struct CallbackOptions
 
 // FVector uses three floats in the supported UE 4.27 game.
 struct Vector { float x, y, z; };
+// Match the reflected DeepRepPath array.
 constexpr int PointCapacity = 16;
-constexpr DWORD RetryMs = 1000;
+// Public EFindName value that interns a name before its Blueprint is loaded.
+constexpr int AddName = 1;
 
 using Find = void* (*)(void*, void*, const wchar_t*, bool);
 using Property = void* (*)(void*, const wchar_t*);
@@ -29,7 +31,9 @@ using MemberInteger = const int* (*)(const void*);
 using Callback = std::function<void(void*, void*, void*, void*)>;
 using Register = uint64_t (*)(Callback, CallbackOptions);
 using Unregister = bool (*)(uint64_t);
+using ConstructName = void (*)(void*, const wchar_t*, int, void*);
 using ObjectName = const void* (*)(const void*);
+using ObjectOuter = const void* const* (*)(const void*);
 using NameToken = uint64_t (*)(const void*);
 
 struct NamedField
@@ -50,16 +54,21 @@ struct Reflection
     MemberInteger width = nullptr;
     MemberInteger dimension = nullptr;
     FieldName fieldName = nullptr;
+    ConstructName constructName = nullptr;
     ObjectName objectName = nullptr;
+    ObjectOuter objectOuter = nullptr;
     NameToken nameToken = nullptr;
     Register registerPost = nullptr;
     Unregister unregister = nullptr;
 };
 
 Reflection api;
+// The loader owns the callback until the mod is uninstalled.
 uint64_t callbackId = 0;
+// Process-local tokens for the owned Blueprint function and its outers.
 uint64_t readFunctionName = 0;
-DWORD lastLookup = 0;
+uint64_t bridgeClassName = 0;
+uint64_t bridgePackageName = 0;
 
 // Find a named loader export. Game addresses and field offsets come from reflection.
 template<typename T>
@@ -82,13 +91,24 @@ bool ResolveReflection()
         Resolve(api.children, Loader, "?GetChildProperties@UStruct@Unreal@RC@@QEAAAEAPEAVFField@23@XZ") &&
         Resolve(api.next, Loader, "?GetNext@FField@Unreal@RC@@AEAAAEAPEAV123@XZ") &&
         Resolve(api.fieldName, Loader, "?GetName@FField@Unreal@RC@@QEAA?AV?$basic_string@_WU?$char_traits@_W@std@@V?$allocator@_W@2@@std@@XZ") &&
+        Resolve(api.constructName, Loader, "??0FName@Unreal@RC@@QEAA@PEB_WW4EFindName@12@PEAX@Z") &&
         Resolve(api.objectName, Loader, "?GetNamePrivate@UObjectBase@Unreal@RC@@QEBAAEBVFName@23@XZ") &&
+        Resolve(api.objectOuter, Loader, "?GetOuterPrivate@UObjectBase@Unreal@RC@@QEBAAEAPEBVUObject@23@XZ") &&
         Resolve(api.nameToken, Loader, "?ToUnstableInt@FName@Unreal@RC@@QEBA_KXZ") &&
         Resolve(api.offset, Loader, "?GetOffset_Internal@FProperty@Unreal@RC@@QEBAAEBHXZ") &&
         Resolve(api.width, Loader, "?GetElementSize@FProperty@Unreal@RC@@QEBAAEBHXZ") &&
         Resolve(api.dimension, Loader, "?GetArrayDim@FProperty@Unreal@RC@@QEBAAEBHXZ") &&
         Resolve(api.registerPost, Loader, "?RegisterProcessEventPostCallback@Hook@Unreal@RC@@YA_KV?$function@$$A6AXAEAV?$TCallbackIterationData@X@Hook@Unreal@RC@@PEAVUObject@34@PEAVUFunction@34@PEAX@Z@std@@UFCallbackOptions@123@@Z") &&
         Resolve(api.unregister, Loader, "?UnregisterCallback@Hook@Unreal@RC@@YA_N_K@Z");
+}
+
+// Intern a name without searching the object array or loading a package.
+uint64_t InternName(const wchar_t* Name)
+{
+    // Allow storage for both the ordinary and case-preserving UE4 FName layout.
+    uint64_t Storage[2]{};
+    api.constructName(Storage, Name, AddName, nullptr);
+    return api.nameToken(Storage);
 }
 
 // Read one scalar property only when its reflected storage matches the requested type.
@@ -161,19 +181,14 @@ void Sample(void* Bridge)
     *Count = Length;
 }
 
-// Compare the process-local name token so the Blueprint may reload across map travel.
+// Filter by the function and its owner without looking up any unloaded assets.
 void OnEvent(void*, void* Object, void* Function, void*)
 {
-    if (!readFunctionName)
-    {
-        const DWORD Now = GetTickCount();
-        if (Now - lastLookup < RetryMs) return;
-        lastLookup = Now;
-        const void* FunctionAsset = api.find(nullptr, nullptr,
-            L"/Game/MollyRoutePreview/BP_RoutePreview.BP_RoutePreview_C:ReadMollyRoute", false);
-        if (FunctionAsset) readFunctionName = api.nameToken(api.objectName(FunctionAsset));
-    }
-    if (readFunctionName && Function && api.nameToken(api.objectName(Function)) == readFunctionName) Sample(Object);
+    if (!Object || !Function || api.nameToken(api.objectName(Function)) != readFunctionName) return;
+    const void* Class = *api.objectOuter(Function);
+    if (!Class || api.nameToken(api.objectName(Class)) != bridgeClassName) return;
+    const void* Package = *api.objectOuter(Class);
+    if (Package && api.nameToken(api.objectName(Package)) == bridgePackageName) Sample(Object);
 }
 }
 
@@ -188,7 +203,13 @@ extern "C" __declspec(dllexport) void ue4ssl_mod_on_unreal_init_v1(void*) noexce
 {
     try
     {
-        if (ResolveReflection()) callbackId = api.registerPost(OnEvent, {});
+        if (ResolveReflection())
+        {
+            readFunctionName = InternName(L"ReadMollyRoute");
+            bridgeClassName = InternName(L"BP_RoutePreview_C");
+            bridgePackageName = InternName(L"/Game/MollyRoutePreview/BP_RoutePreview");
+            if (readFunctionName && bridgeClassName && bridgePackageName) callbackId = api.registerPost(OnEvent, {});
+        }
         if (!callbackId) OutputDebugStringW(L"Molly Route Preview: UE4SS Lite callback unavailable.\n");
     }
     catch (...) { OutputDebugStringW(L"Molly Route Preview: native initialization failed.\n"); }
@@ -199,5 +220,4 @@ extern "C" __declspec(dllexport) void ue4ssl_mod_uninstall_v1(void*) noexcept
 {
     if (callbackId) api.unregister(callbackId);
     callbackId = 0;
-    readFunctionName = 0;
 }

@@ -1,7 +1,6 @@
 // Author the route geometry, material, and Blueprint used by the runtime.
 #include "RouteAssetAuthor.h"
 #include "AssetRegistry/AssetRegistryModule.h"
-#include "AssetRegistry/AssetRegistryState.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/StaticMesh.h"
@@ -153,32 +152,11 @@ UBlueprint* MakeBridge()
     return BP->Status == BS_Error ? nullptr : BP;
 }
 
-// Keep the shipped registry limited to the generated assets.
-bool FilterRegistry(const FString& Input, const FString& Output)
-{
-    FAssetRegistryState Registry;
-    TUniquePtr<FArchive> From(IFileManager::Get().CreateFileReader(*Input));
-    if (!From || !Registry.Load(*From)) return false;
-    TSet<FName> Packages;
-    for (const auto* Name : {TEXT("M_Route"), TEXT("SM_RouteStrip"), TEXT("SM_RouteArrow"), TEXT("BP_RoutePreview")})
-    {
-        Packages.Add(FName(*(FString(Root) + Name)));
-    }
-    FAssetRegistrySerializationOptions Options;
-    Options.bSerializeAssetRegistry = true;
-    Options.bSerializePackageData = true;
-    Registry.PruneAssetData(Packages, {}, Options);
-    TUniquePtr<FArchive> To(IFileManager::Get().CreateFileWriter(*Output));
-    return To && Registry.GetNumAssets() >= Packages.Num() && Registry.Save(*To, Options);
-}
 }
 
-// Produce the four owned assets, or filter the registry after cooking.
-int32 URouteAssetAuthorCommandlet::Main(const FString& Params)
+// Produce the four owned assets.
+int32 URouteAssetAuthorCommandlet::Main(const FString&)
 {
-    FString Input, Output;
-    if (FParse::Value(*Params, TEXT("RegistryInput="), Input) && FParse::Value(*Params, TEXT("RegistryOutput="), Output))
-        return FilterRegistry(Input, Output) ? 0 : 1;
     auto* Material = MakeMaterial();
     auto* Strip = MakeMesh(TEXT("SM_RouteStrip"), Material, false);
     auto* Arrow = MakeMesh(TEXT("SM_RouteArrow"), Material, true);

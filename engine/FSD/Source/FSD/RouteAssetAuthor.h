@@ -10,6 +10,6 @@ class URouteAssetAuthorCommandlet : public UCommandlet
     GENERATED_BODY()
 
 public:
-    // Generate route assets or trim their cooked asset registry.
+    // Generate the route assets.
     int32 Main(const FString& Params) override;
 };

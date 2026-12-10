@@ -10,10 +10,13 @@ const moving = 2;
 // Match the stock full-size Mule and the stock extraction transport.
 const mollyClass = "BP_Donkey_C";
 const extractionClass = /^BP_DropPod_Escape(?:_[A-Za-z0-9]+)*_C\s/;
+// Wait for a playable map before discovery starts. Later seamless travel may bypass this hook.
+const playableMap = /(?:^|[/\\.])(LVL_SpaceRig|LVL_Procedural)(?:\.\1)?(?:[?#]|$)/i;
 
 let active = null;
 let lastError = "";
 let nextUpdate = 0;
+let monitoring = false;
 
 /** Find a local player in the active mission and the replicated escape transport. */
 function mission() {
@@ -46,7 +49,7 @@ function readRoute(bridge, molly) {
   return remaining(points, CallFunction(molly, "K2_GetActorLocation"), index);
 }
 
-/** Retire the local preview on travel, docking, or removal of the original Molly. */
+/** Retire the local preview while its world is still active. */
 function clear() {
   if (name(active?.bridge)) {
     active.presentation.detach();
@@ -97,8 +100,14 @@ function tick() {
   nextUpdate = Date.now() + (active && !lastError ? 0 : idleInterval);
 }
 
-// Keep the recurring timer registered even if the loader interrupts a slow update.
-setInterval(() => {
-  if (typeof __withExecBudget === "function") __withExecBudget(1500, tick);
-  else tick();
-}, activeInterval);
+/** Start discovery after startup and let the live controller identify subsequent missions. */
+function mapLoaded(event) {
+  if (monitoring || event.error || !playableMap.test(event.map)) return;
+  setInterval(() => {
+    if (typeof __withExecBudget === "function") __withExecBudget(1500, tick);
+    else tick();
+  }, activeInterval);
+  monitoring = true;
+}
+
+RegisterLoadMapPostHook(mapLoaded);
