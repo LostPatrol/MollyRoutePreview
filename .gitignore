@@ -1,0 +1,10 @@
+# Keep local packages, editor intermediates and tooling files out of source control.
+/dist/
+/MEMORY.md
+**/Binaries/
+**/DerivedDataCache/
+**/Intermediate/
+**/Saved/
+*.sln
+*.vcxproj*
+.vs/
