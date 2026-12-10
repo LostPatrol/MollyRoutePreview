@@ -15,12 +15,19 @@ const warmStripCount = 45;
 const warmArrowCount = 4;
 // The strip is authored as a 100 cm mesh starting at its local origin.
 const stripLength = 100;
+// Lift the map line above the cave surface captured by the scanner.
+const stripLift = 32;
 // A light vertical separation keeps ground-following arrows above the route.
 const arrowLift = 27;
 
 /** Identify the live object without keeping raw object addresses. */
 export function name(object) {
-  return object?.IsValid?.() ? object.GetFullName() : "";
+  try {
+    return object?.IsValid?.() ? object.GetFullName() : "";
+  } catch {
+    // Unreal can retire a world after the loader's shallow validity check.
+    return "";
+  }
 }
 
 /** Make a synchronous engine call on the game thread. */
@@ -65,66 +72,45 @@ function component(owner, cls, mesh, scannerOnly) {
   __umgDispatchAsync(item, "SetStaticMesh", mesh);
   __umgDispatchAsync(item, "SetCollisionEnabled", 0);
   __umgDispatchAsync(item, "SetCastShadow", false);
-  if (scannerOnly) {
-    __umgDispatchAsync(item, "SetVisibleInSceneCaptureOnly", true);
-    __umgDispatchAsync(item, "SetHiddenInGame", false, false);
-  }
-  __umgDispatchAsync(item, "SetVisibility", false, false);
+  if (scannerOnly) __umgDispatchAsync(item, "SetVisibleInSceneCaptureOnly", true);
+  else __umgDispatchAsync(item, "SetVisibility", false, false);
   __umgDispatchAsync(owner, "FinishAddComponent", item, true, identity);
+  if (scannerOnly) __umgDispatchAsync(item, "SetVisibleOnScanner", false);
   return { item, key: "", visible: false };
 }
 
 /** Apply changed geometry and hide components that have fallen behind Molly. */
-export function makePresentation(owner, player) {
+export function makePresentation(owner) {
   const scannerMesh = asset("SM_RouteStrip", "StaticMesh");
   const arrowMesh = asset("SM_RouteArrow", "StaticMesh");
+  // The scanner rebuilds its capture list from registered native scanner components.
+  const scannerClass = StaticFindObject("/Script/FSD.TerrainScannerStaticMesh");
   const meshClass = StaticFindObject("/Script/Engine.StaticMeshComponent");
   const math = StaticFindObject("/Script/Engine.Default__KismetMathLibrary");
   const strips = [];
+  const dashes = [];
   const arrows = [];
-  let capture = null;
-  let lookingAtMap = false;
-
-  /** Resolve this player's scanner and restore membership when its map opens. */
-  function refreshScanner() {
-    const pawn = CallFunction(player, "K2_GetPawn");
-    const pawnName = name(pawn);
-    if (!pawnName) return;
-    const items = (FindAllOf("TerrainScannerItem") ?? []).filter(item => name(item).includes("LVL_Procedural:PersistentLevel."));
-    const scanner = items.find(item => name(CallFunction(item, "GetOwner")) === pawnName) ?? (items.length === 1 ? items[0] : null);
-    const current = name(scanner) ? GetProperty(scanner, "TerrainScannerCapture") : null;
-    const open = name(scanner) && GetProperty(scanner, "IsLookingAtMap");
-    const replace = name(current) !== name(capture);
-    if (replace && name(capture)) {
-      for (const entry of strips) __umgDispatchAsync(capture, "RemoveShowOnlyComponent", entry.item);
-    }
-    capture = current;
-    if (name(capture) && (replace || (open && !lookingAtMap))) {
-      for (const entry of strips.filter(entry => entry.visible)) __umgDispatchAsync(capture, "ShowOnlyComponent", entry.item);
-    }
-    lookingAtMap = open;
-  }
+  if (!name(scannerClass)) print("[MollyRoutePreview] Terrain Scanner mesh class unavailable");
 
   /** Toggle only entries that actually change visibility. */
   function show(entry, visible, map) {
     if (entry.visible === visible) return;
-    __umgDispatchAsync(entry.item, "SetVisibility", visible, false);
-    if (map) {
-      if (name(capture)) __umgDispatchAsync(capture, visible ? "ShowOnlyComponent" : "RemoveShowOnlyComponent", entry.item);
-    }
+    if (map) __umgDispatchAsync(entry.item, "SetVisibleOnScanner", visible);
+    else __umgDispatchAsync(entry.item, "SetVisibility", visible, false);
     entry.visible = visible;
   }
 
   /** Move or reuse the meshes needed by one render view. */
   function update(pool, shapes, map) {
     for (let index = 0; index < shapes.length; index++) {
-      const entry = pool[index] ?? (pool[index] = component(owner, meshClass, map ? scannerMesh : arrowMesh, map));
+      const entry = pool[index] ?? (pool[index] = component(owner, map ? scannerClass : meshClass, map ? scannerMesh : arrowMesh, map));
       const shape = shapes[index];
       const key = JSON.stringify(shape);
       if (entry.key !== key) {
         if (map) {
-          const scale = { X: shape.length / stripLength, Y: 1, Z: 1 };
-          const transform = CallFunction(math, "MakeTransform", shape.location, shape.rotation, scale);
+          const scale = { X: shape.length / stripLength, Y: shape.width ?? 1, Z: 1 };
+          const location = { ...shape.location, Z: shape.location.Z + stripLift };
+          const transform = CallFunction(math, "MakeTransform", location, shape.rotation, scale);
           __umgDispatchAsync(entry.item, "K2_SetWorldTransform", transform, false, {}, true);
         } else {
           const location = { ...shape.location, Z: shape.location.Z + arrowLift };
@@ -141,22 +127,23 @@ export function makePresentation(owner, player) {
   return {
     /** Amortize registration before the first movement snapshot is available. */
     prepare() {
-      for (let count = 0; count < 2 && strips.length < warmStripCount; count++) {
-        strips.push(component(owner, meshClass, scannerMesh, true));
+      for (let count = 0; name(scannerClass) && count < 2 && strips.length < warmStripCount; count++) {
+        strips.push(component(owner, scannerClass, scannerMesh, true));
       }
       if (arrows.length < warmArrowCount) arrows.push(component(owner, meshClass, arrowMesh, false));
     },
-    /** Remove only the preview's entries from the local scanner. */
+    /** Unregister the route strips before their preview actor is destroyed. */
     detach() {
-      if (name(capture)) {
-        for (const entry of strips) __umgDispatchAsync(capture, "RemoveShowOnlyComponent", entry.item);
-      }
+      for (const entry of strips) show(entry, false, true);
+      for (const entry of dashes) show(entry, false, true);
     },
     /** Advance both views from one route sample. */
     render(route) {
-      if (route.strips.length || name(capture)) refreshScanner();
-      update(strips, route.strips, true);
       update(arrows, route.arrows.slice(0, maxArrows), false);
+      if (name(scannerClass)) {
+        update(strips, route.strips, true);
+        update(dashes, route.dashes, true);
+      }
     },
   };
 }

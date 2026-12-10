@@ -23,6 +23,9 @@ constexpr TCHAR Root[] = TEXT("/Game/MollyRoutePreview/");
 constexpr int32 PointCapacity = 16;
 // Both meshes use centimeters and point along positive X.
 constexpr float NominalLength = 100.0f;
+// Keep the scanner line thick enough to resolve at the map's default zoom.
+constexpr float StripHalfWidth = 18.0f;
+constexpr float StripHalfHeight = 12.0f;
 
 // Create or reopen an owned package by its short asset name.
 UPackage* MakePackage(const TCHAR* Name)
@@ -39,17 +42,25 @@ bool Save(UObject* Asset)
     return UPackage::SavePackage(Package, Asset, RF_Public | RF_Standalone, *Path, GError);
 }
 
-// Give the route a teal emissive color with the engine's default depth test.
-UMaterial* MakeMaterial()
+// Match the scanner's BaseColor capture while keeping cave arrows emissive.
+UMaterial* MakeMaterial(const TCHAR* Name, bool Scanner)
 {
-    constexpr TCHAR Name[] = TEXT("M_Route");
     auto* Material = NewObject<UMaterial>(MakePackage(Name), Name, RF_Public | RF_Standalone);
-    Material->SetShadingModel(MSM_Unlit);
     Material->TwoSided = true;
     auto* Color = NewObject<UMaterialExpressionConstant3Vector>(Material);
-    Color->Constant = FLinearColor(0.04f, 1.20f, 1.65f);
     Material->Expressions.Add(Color);
-    Material->EmissiveColor.Expression = Color;
+    if (Scanner)
+    {
+        Material->SetShadingModel(MSM_DefaultLit);
+        Color->Constant = FLinearColor(0.025f, 0.85f, 1.0f);
+        Material->BaseColor.Expression = Color;
+    }
+    else
+    {
+        Material->SetShadingModel(MSM_Unlit);
+        Color->Constant = FLinearColor(0.04f, 1.20f, 1.65f);
+        Material->EmissiveColor.Expression = Color;
+    }
     Material->PostEditChange();
     return Material;
 }
@@ -112,8 +123,9 @@ UStaticMesh* MakeMesh(const TCHAR* Name, UMaterial* Material, bool Arrow)
     }
     else
     {
-        const FVector2D Strip[] = {{0.f,-2.5f}, {NominalLength,-2.5f}, {NominalLength,2.5f}, {0.f,2.5f}};
-        AddPrism(Mesh, Group, MakeArrayView(Strip), 2.5f);
+        const FVector2D Strip[] = {{0.f,-StripHalfWidth}, {NominalLength,-StripHalfWidth},
+            {NominalLength,StripHalfWidth}, {0.f,StripHalfWidth}};
+        AddPrism(Mesh, Group, MakeArrayView(Strip), StripHalfHeight);
     }
     UStaticMesh::FBuildMeshDescriptionsParams Params;
     Params.bBuildSimpleCollision = false;
@@ -133,7 +145,8 @@ UBlueprint* MakeBridge()
     FBlueprintEditorUtils::AddMemberVariable(BP, TEXT("SourceMolly"), ObjectType);
     FEdGraphPinType IntType;
     IntType.PinCategory = UEdGraphSchema_K2::PC_Int;
-    for (const auto* Field : {TEXT("RouteCount"), TEXT("RouteIndex"), TEXT("RouteState")})
+    for (const auto* Field : {TEXT("RouteCount"), TEXT("RouteIndex"), TEXT("RouteState"), TEXT("CoarseStatus"),
+            TEXT("CoarseRevision"), TEXT("CoarseJoinIndex")})
     {
         FBlueprintEditorUtils::AddMemberVariable(BP, Field, IntType);
     }
@@ -145,6 +158,8 @@ UBlueprint* MakeBridge()
     {
         FBlueprintEditorUtils::AddMemberVariable(BP, *FString::Printf(TEXT("RouteOffset%d"), Index), VectorType);
     }
+    VectorType.ContainerType = EPinContainerType::Array;
+    FBlueprintEditorUtils::AddMemberVariable(BP, TEXT("CoarsePoints"), VectorType);
     auto* Sample = FBlueprintEditorUtils::CreateNewGraph(BP, TEXT("ReadMollyRoute"),
         UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
     FBlueprintEditorUtils::AddFunctionGraph<UFunction>(BP, Sample, true, nullptr);
@@ -154,12 +169,14 @@ UBlueprint* MakeBridge()
 
 }
 
-// Produce the four owned assets.
+// Produce the owned meshes, materials, and reflected route bridge.
 int32 URouteAssetAuthorCommandlet::Main(const FString&)
 {
-    auto* Material = MakeMaterial();
-    auto* Strip = MakeMesh(TEXT("SM_RouteStrip"), Material, false);
-    auto* Arrow = MakeMesh(TEXT("SM_RouteArrow"), Material, true);
+    auto* ArrowMaterial = MakeMaterial(TEXT("M_Route"), false);
+    auto* ScannerMaterial = MakeMaterial(TEXT("M_RouteScanner"), true);
+    auto* Strip = MakeMesh(TEXT("SM_RouteStrip"), ScannerMaterial, false);
+    auto* Arrow = MakeMesh(TEXT("SM_RouteArrow"), ArrowMaterial, true);
     auto* Bridge = MakeBridge();
-    return Strip && Arrow && Bridge && Save(Material) && Save(Strip) && Save(Arrow) && Save(Bridge) ? 0 : 1;
+    return Strip && Arrow && Bridge && Save(ArrowMaterial) && Save(ScannerMaterial) &&
+        Save(Strip) && Save(Arrow) && Save(Bridge) ? 0 : 1;
 }

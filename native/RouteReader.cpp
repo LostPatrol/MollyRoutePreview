@@ -5,6 +5,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include "CoarseRoute.h"
 
 namespace
 {
@@ -17,8 +18,7 @@ struct CallbackOptions
     std::wstring hook = L"ReadMollyRoute";
 };
 
-// FVector uses three floats in the supported UE 4.27 game.
-struct Vector { float x, y, z; };
+using route::Vector;
 // Match the reflected DeepRepPath array.
 constexpr int PointCapacity = 16;
 // Public EFindName value that interns a name before its Blueprint is loaded.
@@ -60,6 +60,7 @@ struct Reflection
     NameToken nameToken = nullptr;
     Register registerPost = nullptr;
     Unregister unregister = nullptr;
+    route::Reallocate reallocate = nullptr;
 };
 
 Reflection api;
@@ -138,6 +139,20 @@ bool Fits(const void* Field, int Width, int Count, int StructWidth)
         *api.offset(Field) >= 0 && *api.offset(Field) <= StructWidth - Width * Count;
 }
 
+// Update the optional coarse path on the same local Blueprint that holds the precise window.
+void PublishCoarse(void* Bridge, void* Movement)
+{
+    int* Status = Value<int>(Bridge, L"CoarseStatus");
+    if (!Status) return;
+    *Status = route::CoarseStatus();
+    if (*Status != 1) return;
+    route::WatchMovement(Bridge, Movement);
+    auto* Points = Value<route::Array<Vector>>(Bridge, L"CoarsePoints");
+    auto* Revision = Value<std::uint32_t>(Bridge, L"CoarseRevision");
+    int* JoinIndex = Value<int>(Bridge, L"CoarseJoinIndex");
+    if (Points && Revision && JoinIndex) route::WriteCoarse(Bridge, *Points, *Revision, *JoinIndex, api.reallocate);
+}
+
 // Write an isolated snapshot to the preview Blueprint and leave stock movement untouched.
 void Sample(void* Bridge)
 {
@@ -150,6 +165,7 @@ void Sample(void* Bridge)
     *State = -1;
     auto** Source = Value<void*>(Bridge, L"SourceMolly");
     auto** Movement = Source ? Value<void*>(*Source, L"PathfinderMovement") : nullptr;
+    PublishCoarse(Bridge, Movement ? *Movement : nullptr);
     if (!Movement || !*Movement) return;
     void* Path = api.property(*Movement, L"Path");
     const int* Progress = Value<int>(*Movement, L"CurrentPathIndex");
@@ -209,6 +225,8 @@ extern "C" __declspec(dllexport) void ue4ssl_mod_on_unreal_init_v1(void*) noexce
             bridgeClassName = InternName(L"BP_RoutePreview_C");
             bridgePackageName = InternName(L"/Game/MollyRoutePreview/BP_RoutePreview");
             if (readFunctionName && bridgeClassName && bridgePackageName) callbackId = api.registerPost(OnEvent, {});
+            if (callbackId && Resolve(api.reallocate, GetModuleHandleW(L"UE4SSL.dll"),
+                "?Realloc@FMemory@Unreal@RC@@SAPEAXPEAX_KI@Z")) route::InstallCoarseHooks();
         }
         if (!callbackId) OutputDebugStringW(L"Molly Route Preview: UE4SS Lite callback unavailable.\n");
     }
@@ -220,4 +238,5 @@ extern "C" __declspec(dllexport) void ue4ssl_mod_uninstall_v1(void*) noexcept
 {
     if (callbackId) api.unregister(callbackId);
     callbackId = 0;
+    route::StopCoarseHooks();
 }

@@ -1,4 +1,4 @@
-# Create the four cooked route assets and verify their standalone Pak.
+# Cook the owned route assets and verify their standalone Pak.
 #Requires -Version 7.4
 param([string]$EngineRoot = (Join-Path $env:ProgramFiles 'Epic Games/UE_4.27'))
 
@@ -33,7 +33,7 @@ Invoke-Stage $editor 'cook' ($common + @('-run=Cook','-TargetPlatform=WindowsNoE
 $cooked = Join-Path $run 'Cooked/FSD'
 $response = Join-Path $run 'pak-response.txt'
 $files = @(Get-ChildItem -LiteralPath "$cooked/Content/MollyRoutePreview" -File | Sort-Object Name)
-if (@($files | Where-Object Extension -eq '.uasset').Count -ne 4) { throw 'Expected four cooked route packages.' }
+if (@($files | Where-Object Extension -eq '.uasset').Count -ne 5) { throw 'Expected five cooked route packages.' }
 if (Get-ChildItem -LiteralPath "$cooked/Content" -Filter 'ShaderArchive-FSD-*.ushaderbytecode' -File) {
     throw 'The cooker emitted a project-wide material shader library. Check the inline shader packaging configuration.'
 }
