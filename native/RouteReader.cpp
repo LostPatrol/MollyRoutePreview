@@ -66,10 +66,11 @@ struct Reflection
 Reflection api;
 // The loader owns the callback until the mod is uninstalled.
 uint64_t callbackId = 0;
-// Process-local tokens for the owned Blueprint function and its outers.
+// Process-local tokens for the owned Blueprint and the actor lifecycle event.
 uint64_t readFunctionName = 0;
 uint64_t bridgeClassName = 0;
 uint64_t bridgePackageName = 0;
+uint64_t endPlayName = 0;
 
 // Find a named loader export. Game addresses and field offsets come from reflection.
 template<typename T>
@@ -200,7 +201,14 @@ void Sample(void* Bridge)
 // Filter by the function and its owner without looking up any unloaded assets.
 void OnEvent(void*, void* Object, void* Function, void*)
 {
-    if (!Object || !Function || api.nameToken(api.objectName(Function)) != readFunctionName) return;
+    if (!Object || !Function) return;
+    const auto Name = api.nameToken(api.objectName(Function));
+    if (Name == endPlayName)
+    {
+        route::ForgetBridge(Object);
+        return;
+    }
+    if (Name != readFunctionName) return;
     const void* Class = *api.objectOuter(Function);
     if (!Class || api.nameToken(api.objectName(Class)) != bridgeClassName) return;
     const void* Package = *api.objectOuter(Class);
@@ -224,6 +232,7 @@ extern "C" __declspec(dllexport) void ue4ssl_mod_on_unreal_init_v1(void*) noexce
             readFunctionName = InternName(L"ReadMollyRoute");
             bridgeClassName = InternName(L"BP_RoutePreview_C");
             bridgePackageName = InternName(L"/Game/MollyRoutePreview/BP_RoutePreview");
+            endPlayName = InternName(L"ReceiveEndPlay");
             if (readFunctionName && bridgeClassName && bridgePackageName) callbackId = api.registerPost(OnEvent, {});
             if (callbackId && Resolve(api.reallocate, GetModuleHandleW(L"UE4SSL.dll"),
                 "?Realloc@FMemory@Unreal@RC@@SAPEAXPEAX_KI@Z")) route::InstallCoarseHooks();

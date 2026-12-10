@@ -86,6 +86,18 @@ std::atomic<int> hookStatus{-1};
 // The matching profile supplies the stock cell scale before the hooks are enabled.
 float coarseVoxelSize = 0.f;
 
+// Replace the association and invalidate in-flight results under routeMutex.
+void ResetWatch(void* bridge, void* movement)
+{
+    watchedBridge = bridge;
+    pendingRequest = nullptr;
+    computed = {};
+    active = {};
+    ++ticket;
+    ++activeRevision;
+    watchedMovement.store(movement, std::memory_order_release);
+}
+
 // Read the known layout without imposing alignment on packed graph fields.
 template<typename T> T Read(const void* address, std::size_t offset)
 {
@@ -291,13 +303,14 @@ void WatchMovement(void* bridge, void* movement)
 {
     std::lock_guard lock(routeMutex);
     if (bridge == watchedBridge && movement == watchedMovement.load(std::memory_order_relaxed)) return;
-    watchedBridge = bridge;
-    pendingRequest = nullptr;
-    computed = {};
-    active = {};
-    ++ticket;
-    ++activeRevision;
-    watchedMovement.store(movement, std::memory_order_release);
+    ResetWatch(bridge, movement);
+}
+
+// Ignore EndPlay from any actor other than the currently watched bridge.
+void ForgetBridge(void* bridge)
+{
+    std::lock_guard lock(routeMutex);
+    if (bridge == watchedBridge) ResetWatch(nullptr, nullptr);
 }
 
 // Publish only changed data, allocating the owned TArray with Unreal's allocator.

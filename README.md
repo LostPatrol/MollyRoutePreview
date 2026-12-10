@@ -5,7 +5,7 @@ During extraction, the Terrain Scanner draws a solid teal line for Molly's next 
 
 ## Installation
 
-Version `1.1.1` supports Windows Steam builds `27284476` and `27111607`. Enable UE4SS Lite and its JavaScript runtime in your MintCat profile. [GitHub Releases](https://github.com/LostPatrol/MollyRoutePreview/releases)
+Version `1.1.2` supports Windows Steam builds `27284476` and `27111607`. Enable UE4SS Lite and its JavaScript runtime in your MintCat profile. [GitHub Releases](https://github.com/LostPatrol/MollyRoutePreview/releases)
 
 1. Add `MollyRoutePreview_P.pak` to the profile as a local Pak and apply changes.
 2. Copy the archive's `molly-route-preview` directory into `FSD/Binaries/Win64/ue4ss/mods`. Keep its `main.dll` and `js` directory together.
@@ -15,6 +15,6 @@ The route graphics are local to the installing player. The dashed continuation u
 
 ## Build
 
-Run `pwsh -File scripts/Build.ps1` with Unreal Engine 4.27.2, MSVC x64, and the Windows SDK installed. The output is `dist/MollyRoutePreview-1.1.1.zip`. To build in a standalone checkout, keep its parent directory writable for the build intermediates.
+Run `pwsh -File scripts/Build.ps1` with Unreal Engine 4.27.2, MSVC x64, and the Windows SDK installed. The output is `dist/MollyRoutePreview-1.1.2.zip`. To build in a standalone checkout, keep its parent directory writable for the build intermediates.
 
 The source and original route assets are available under the MIT license. The bundled MinHook dependency includes its own license notice. [MIT license](LICENSE) · [MinHook notice](third_party/MinHook/LICENSE.txt)

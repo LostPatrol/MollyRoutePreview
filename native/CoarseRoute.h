@@ -21,6 +21,8 @@ void StopCoarseHooks();
 int CoarseStatus();
 // Watch exactly the movement component used by the current preview actor.
 void WatchMovement(void* bridge, void* movement);
+// Retire the matching watch when its preview actor ends play.
+void ForgetBridge(void* bridge);
 // Copy a changed coarse route into the actor's reflected output fields.
 void WriteCoarse(void* bridge, Array<Vector>& points, std::uint32_t& revision, int& joinIndex, Reallocate reallocate);
 }

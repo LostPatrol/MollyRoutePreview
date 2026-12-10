@@ -13,6 +13,8 @@ const moving = 2;
 const mollyClass = "/Game/GameElements/Donkey/BP_Donkey.BP_Donkey_C";
 // Match the stock escape transport during extraction.
 const extractionClass = /^BP_DropPod_Escape(?:_[A-Za-z0-9]+)*_C\s/;
+// Match controllers and game states that belong to a generated mission.
+const missionLevel = "LVL_Procedural:PersistentLevel.";
 // Wait for a playable map before discovery starts. Later seamless travel may bypass this hook.
 const playableMap = /(?:^|[/\\.])(LVL_SpaceRig|LVL_Procedural)(?:\.\1)?(?:[?#]|$)/i;
 
@@ -24,13 +26,17 @@ let coarseUnavailableLogged = false;
 
 /** Identify the live mission and, during extraction, its escape transport. */
 function mission() {
-  const player = (FindAllOf("PlayerController") ?? []).find(item =>
-    name(item).includes("LVL_Procedural:PersistentLevel.") && CallFunction(item, "IsLocalController"));
-  if (!player) return null;
+  // The local player tracks the current controller through seamless travel.
+  const game = (FindAllOf("FSDGameInstance") ?? []).find(item => name(item).includes("GameEngine"));
+  const localPlayer = game && GetProperty(game, "LocalPlayers")?.[0];
+  const player = name(localPlayer) ? GetProperty(localPlayer, "PlayerController") : null;
+  const playerName = name(player);
+  if (!playerName) return null;
+  if (!playerName.includes(missionLevel)) return { stateName: "" };
   const statics = StaticFindObject("/Script/Engine.Default__GameplayStatics");
   const state = call(statics, "GetGameState", player);
   const stateName = name(state);
-  if (!stateName) return null;
+  if (!stateName.includes(missionLevel)) return null;
   const podName = name(GetProperty(state, "EscapePod"));
   return { player, statics, stateName, stateAddress: state.GetAddress(), podName: extractionClass.test(podName) ? podName : "" };
 }
@@ -77,11 +83,7 @@ function readRoute(preview) {
 function clear() {
   const previous = active;
   active = null;
-  if (!name(previous?.bridge)) return;
-  try {
-    SetProperty(previous.bridge, "SourceMolly", null);
-    call(previous.bridge, "ReadMollyRoute");
-  } catch {} // World teardown can retire the bridge before the observer is reset.
+  if (!previous?.bridge || name(previous.bridge) !== previous.bridgeName) return;
   try {
     previous.presentation.detach();
   } finally {
@@ -92,24 +94,40 @@ function clear() {
 /** Poll the local game state and publish one complete geometry snapshot. */
 function update() {
   const peer = mission();
-  // A new world owns its own meshes. Its preview must not touch the outgoing world's objects.
-  if (active && peer && (active.stateAddress !== peer.stateAddress || active.stateName !== peer.stateName)) active = null;
-  if (!peer?.podName) {
-    if (active) clear();
+  if (!peer) return;
+  // World teardown retires the actor and components in the outgoing world.
+  if (!peer.stateName) {
+    active = null;
     return;
   }
-  if (active && (active.podName !== peer.podName || name(active.molly) !== active.mollyName ||
-    name(active.bridge) !== active.bridgeName)) clear();
-  if (!active) {
+  if (active && (active.stateAddress !== peer.stateAddress || active.stateName !== peer.stateName)) active = null;
+  if (active && (active.podName !== peer.podName || (!active.finished &&
+    (name(active.molly) !== active.mollyName || name(active.bridge) !== active.bridgeName)))) clear();
+  if (!peer.podName || active?.finished) return;
+
+  let molly = active?.molly;
+  if (!molly) {
     const cls = StaticFindObject(mollyClass);
     if (!name(cls)) return;
-    const molly = call(peer.statics, "GetActorOfClass", peer.player, cls);
-    if (!name(molly)) return;
+    molly = call(peer.statics, "GetActorOfClass", peer.player, cls);
+  }
+  const mollyName = name(molly);
+  if (!mollyName) return;
+  if (name(call(molly, "GetAttachParentActor")) === peer.podName) {
+    try {
+      clear();
+    } finally {
+      // Keep only the completed extraction's identity until the next pod or world.
+      active = { stateAddress: peer.stateAddress, stateName: peer.stateName, podName: peer.podName, finished: true };
+    }
+    return;
+  }
+  if (!active) {
     const bridge = spawnPreview(peer.player);
     try {
       SetProperty(bridge, "SourceMolly", molly);
       SetProperty(bridge, "RouteState", -3);
-      active = { bridge, bridgeName: name(bridge), molly, mollyName: name(molly), podName: peer.podName,
+      active = { bridge, bridgeName: name(bridge), molly, mollyName, podName: peer.podName,
         stateName: peer.stateName, stateAddress: peer.stateAddress, presentation: makePresentation(bridge),
         coarseRevision: -1, coarsePoints: [], coarseJoin: 0, sawRoute: false };
       print("[MollyRoutePreview] Extraction preview initialized");
@@ -118,13 +136,12 @@ function update() {
       throw error;
     }
   }
-  const attached = CallFunction(active.molly, "GetAttachParentActor");
-  const route = name(attached) === peer.podName ? { near: [], far: [] } : readRoute(active);
+  const route = readRoute(active);
   if (route.near.length >= 2 && !active.sawRoute) {
     active.sawRoute = true;
     print("[MollyRoutePreview] Received a moving route");
   }
-  if (route.near.length < 2 && !name(attached).startsWith("BP_DropPod_Escape")) active.presentation.prepare();
+  if (route.near.length < 2) active.presentation.prepare();
   active.presentation.render(geometry(route.near, route.far));
 }
 
@@ -138,9 +155,8 @@ function tick() {
     const message = String(error);
     if (message !== lastError) print("[MollyRoutePreview] " + message);
     lastError = message;
-    try { active?.presentation.render({ strips: [], dashes: [], arrows: [] }); } catch {}
   }
-  nextUpdate = Date.now() + (active && !lastError ? 0 : idleInterval);
+  nextUpdate = Date.now() + (active?.bridge && !lastError ? 0 : idleInterval);
 }
 
 /** Start one discovery timer, even if map notifications are unavailable or missed. */
