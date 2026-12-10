@@ -5,6 +5,8 @@ import { call, makePresentation, name, spawnPreview } from "./presentation.js";
 // Discovery can run slower than the visible leading edge.
 const idleInterval = 750;
 const activeInterval = 175;
+// Leave startup clear before falling back on live controller discovery.
+const startupDelay = 12000;
 // UE4.27 movement state for an accepted path being traversed.
 const moving = 2;
 // Match the stock full-size Mule and the stock extraction transport.
@@ -73,7 +75,8 @@ function update() {
     try {
       SetProperty(bridge, "SourceMolly", molly);
       SetProperty(bridge, "RouteState", -3);
-      active = { bridge, molly, pod: peer.pod, presentation: makePresentation(bridge, peer.player) };
+      active = { bridge, molly, pod: peer.pod, presentation: makePresentation(bridge, peer.player), sawRoute: false };
+      print("[MollyRoutePreview] Extraction preview initialized");
     } catch (error) {
       if (name(bridge)) call(bridge, "K2_DestroyActor");
       throw error;
@@ -81,6 +84,10 @@ function update() {
   }
   const attached = CallFunction(active.molly, "GetAttachParentActor");
   const route = name(attached) === name(peer.pod) ? [] : readRoute(active.bridge, active.molly);
+  if (route.length >= 2 && !active.sawRoute) {
+    active.sawRoute = true;
+    print("[MollyRoutePreview] Received a moving route");
+  }
   if (route.length < 2 && !name(attached).startsWith("BP_DropPod_Escape")) active.presentation.prepare();
   active.presentation.render(geometry(route));
 }
@@ -100,14 +107,25 @@ function tick() {
   nextUpdate = Date.now() + (active && !lastError ? 0 : idleInterval);
 }
 
-/** Start discovery after startup and let the live controller identify subsequent missions. */
-function mapLoaded(event) {
-  if (monitoring || event.error || !playableMap.test(event.map)) return;
+/** Start one discovery timer, even if map notifications are unavailable or missed. */
+function startMonitoring() {
+  if (monitoring) return;
   setInterval(() => {
     if (typeof __withExecBudget === "function") __withExecBudget(1500, tick);
     else tick();
   }, activeInterval);
   monitoring = true;
+  print("[MollyRoutePreview] Monitoring for extraction");
 }
 
-RegisterLoadMapPostHook(mapLoaded);
+/** Start discovery as soon as a playable map is reported. */
+function mapLoaded(event) {
+  if (!event.error && playableMap.test(event.map)) startMonitoring();
+}
+
+setTimeout(startMonitoring, startupDelay);
+if (typeof RegisterLoadMapPostHook === "function") {
+  try { RegisterLoadMapPostHook(mapLoaded); } catch (error) {
+    print("[MollyRoutePreview] LoadMap hook unavailable: " + String(error));
+  }
+}
