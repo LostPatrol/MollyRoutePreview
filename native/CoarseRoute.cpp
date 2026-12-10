@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <vector>
 #include "CoarseRoute.h"
@@ -14,14 +15,26 @@ namespace route
 {
 namespace
 {
-// Steam 27111607 entry points confirmed against the request and result call sites.
-struct Binding { std::uintptr_t address; std::array<unsigned char, 16> prefix; };
-constexpr Binding Submit{0x019ab340, {0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57}};
-constexpr Binding Execute{0x019a3f40, {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x40,0x48,0x8b,0xd9,0x48,0x8d,0x41}};
-constexpr Binding Refine{0x03ef7f10, {0x48,0x8b,0xc4,0x48,0x89,0x58,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}};
-constexpr Binding Receive{0x019a13c0, {0x40,0x55,0x53,0x56,0x57,0x48,0x8d,0xac,0x24,0x58,0xff,0xff,0xff,0x48,0x81,0xec}};
-// World units per coarse cell and the secondary listener base of the movement component.
-constexpr std::uintptr_t CellSize = 0x0618d840;
+// These Submit, Execute, Refine and Receive prefixes and request layouts match on both builds.
+constexpr unsigned char EntryPrefixes[][16]{
+    {0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57},
+    {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x40,0x48,0x8b,0xd9,0x48,0x8d,0x41},
+    {0x48,0x8b,0xc4,0x48,0x89,0x58,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56},
+    {0x40,0x55,0x53,0x56,0x57,0x48,0x8d,0xac,0x24,0x58,0xff,0xff,0xff,0x48,0x81,0xec},
+};
+struct Profile
+{
+    const char* build;
+    std::array<std::uintptr_t, std::size(EntryPrefixes)> entries;
+    std::uintptr_t cellSize;
+};
+// Reviewed function and cell-size RVAs for each supported Steam image.
+constexpr Profile Profiles[]{
+    {"27284476", {0x019acaf0, 0x019a5700, 0x03efc290, 0x019a2b80}, 0x06192ac0},
+    {"27111607", {0x019ab340, 0x019a3f40, 0x03ef7f10, 0x019a13c0}, 0x0618d840},
+};
+// Stock world units per coarse cell and secondary movement listener base.
+constexpr float ExpectedCellSize = 200.f;
 constexpr std::uintptr_t Listener = 0x138;
 // The baked walk request has kind 0 and uses the stock Molly's large navigation grid.
 constexpr int WalkRequest = 0;
@@ -68,9 +81,10 @@ struct Search { void* context = nullptr; const void* target = nullptr; };
 thread_local Search* currentSearch = nullptr;
 
 // Keep the originals alive for calls already in flight at loader shutdown.
-std::array<void*, 4> hookTargets{};
+std::array<void*, std::size(EntryPrefixes)> hookTargets{};
 std::atomic<int> hookStatus{-1};
-const unsigned char* gameBase = nullptr;
+// The matching profile supplies the stock cell scale before the hooks are enabled.
+float coarseVoxelSize = 0.f;
 
 // Read the known layout without imposing alignment on packed graph fields.
 template<typename T> T Read(const void* address, std::size_t offset)
@@ -102,9 +116,8 @@ Plan CopyPlan(const Search& search, const void* request)
     const void* graph = Read<const void*>(search.context, 0);
     const auto* nodes = graph ? Read<const unsigned char*>(graph, 0) : nullptr;
     if (!nodes) return plan;
-    const float voxelSize = Read<float>(gameBase, CellSize) / VoxelsPerCell;
     const Vector goal = Read<Vector>(request, RequestGoal);
-    if (!(voxelSize > 0.f) || !std::isfinite(goal.x) || !std::isfinite(goal.y) || !std::isfinite(goal.z)) return plan;
+    if (!std::isfinite(goal.x) || !std::isfinite(goal.y) || !std::isfinite(goal.z)) return plan;
 
     plan.points.reserve(indices.count + 1);
     plan.joinIndex = indices.count - 1;
@@ -114,7 +127,7 @@ Plan CopyPlan(const Search& search, const void* request)
         if (id < 0) return {};
         const auto* node = nodes + std::size_t(id) * NodeStride;
         if (node == search.target) plan.joinIndex = i;
-        plan.points.push_back(NodePosition(Read<PackedNode>(node, 0), voxelSize));
+        plan.points.push_back(NodePosition(Read<PackedNode>(node, 0), coarseVoxelSize));
     }
     const Vector end = plan.points.back();
     const float x = end.x - goal.x, y = end.y - goal.y, z = end.z - goal.z;
@@ -193,23 +206,39 @@ void OnReceive(void* listener, void* request)
     }
 }
 
-// Verify all native entries against the loaded game's executable image.
+// Select a complete native profile only when every entry and the stock scale match.
+const Profile* FindProfile(const unsigned char* image, std::size_t size)
+{
+    for (const auto& profile : Profiles)
+    {
+        // The cell-size constant follows the four entry points in each reviewed image.
+        if (size < profile.cellSize + sizeof(float) || Read<float>(image, profile.cellSize) != ExpectedCellSize) continue;
+        std::size_t index = 0;
+        for (; index < profile.entries.size(); ++index)
+        {
+            const auto& prefix = EntryPrefixes[index];
+            if (std::memcmp(image + profile.entries[index], prefix, sizeof(prefix)) != 0) break;
+        }
+        if (index == profile.entries.size()) return &profile;
+    }
+    return nullptr;
+}
+
+// Verify the loaded game image and prepare only the selected profile's entry points.
 bool MatchImage()
 {
     const HMODULE game = GetModuleHandleW(nullptr);
     if (!game) return false;
-    gameBase = reinterpret_cast<const unsigned char*>(game);
+    auto* gameBase = reinterpret_cast<unsigned char*>(game);
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(gameBase);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(gameBase + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage <= CellSize + sizeof(float)) return false;
-    const std::array fields{Submit, Execute, Refine, Receive};
-    for (std::size_t index = 0; index < fields.size(); ++index)
-    {
-        const auto& entry = fields[index];
-        if (std::memcmp(gameBase + entry.address, entry.prefix.data(), entry.prefix.size()) != 0) return false;
-        hookTargets[index] = const_cast<unsigned char*>(gameBase + entry.address);
-    }
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const auto* profile = FindProfile(gameBase, nt->OptionalHeader.SizeOfImage);
+    if (!profile) return false;
+    for (std::size_t index = 0; index < profile->entries.size(); ++index)
+        hookTargets[index] = gameBase + profile->entries[index];
+    coarseVoxelSize = Read<float>(gameBase, profile->cellSize) / VoxelsPerCell;
     return true;
 }
 
