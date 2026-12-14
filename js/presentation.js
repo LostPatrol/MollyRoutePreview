@@ -64,6 +64,8 @@ export function spawnRouteActor(player, blueprint) {
 function component(owner, cls, mesh) {
   const item = call(owner, "AddComponentByClass", cls, true, identity, true);
   if (!name(item)) throw new Error("Unable to create a route mesh component");
+  // Registration may run after the hide request. Start hidden even in that order.
+  SetProperty(item, "bVisibleAtBeginPlay", false);
   __umgDispatchAsync(item, "SetStaticMesh", mesh);
   __umgDispatchAsync(item, "SetCollisionEnabled", 0);
   __umgDispatchAsync(item, "SetCastShadow", false);
@@ -81,6 +83,7 @@ export function makePresentation(owner) {
   const math = StaticFindObject("/Script/Engine.Default__KismetMathLibrary");
   const strips = [];
   const dashes = [];
+  let checkAfterStop = false;
   if (!name(scannerClass)) print("[MollyRoutePreview] Terrain Scanner mesh class unavailable");
 
   /** Toggle only entries that actually change visibility. */
@@ -111,7 +114,16 @@ export function makePresentation(owner) {
   return {
     /** Amortize registration before the first movement snapshot is available. */
     prepare() {
-      for (let count = 0; name(scannerClass) && count < 2 && strips.length < warmStripCount; count++) {
+      // Reconcile queued visibility changes once after a walk, never on every idle poll.
+      if (checkAfterStop) {
+        checkAfterStop = false;
+        for (const entry of [...strips, ...dashes]) {
+          if (!entry.visible && GetProperty(entry.item, "bVisibleOnScanner")) {
+            __umgDispatchAsync(entry.item, "SetVisibleOnScanner", false);
+          }
+        }
+      }
+      for (let count = 0; strips.length < warmStripCount && count < 2 && name(scannerClass); count++) {
         strips.push(component(owner, scannerClass, scannerMesh));
       }
     },
@@ -125,6 +137,7 @@ export function makePresentation(owner) {
       if (name(scannerClass)) {
         update(strips, route.strips);
         update(dashes, route.dashes);
+        checkAfterStop = !route.strips.length && !route.dashes.length;
       }
     },
   };

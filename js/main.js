@@ -1,10 +1,11 @@
-// Show the untraversed stock Molly route during drop-pod extraction.
+// Show the remaining path of the original full-size Molly on the Terrain Scanner.
 import { add, continuation, geometry, isVector, remaining } from "./geometry.js";
 import { asset, call, makePresentation, name, spawnRouteActor } from "./presentation.js";
 
-// Only extraction needs to follow the visible leading edge.
+// Keep the native listener attached between walks, but sample less often at rest.
 const outsideMissionInterval = 2000;
 const idleInterval = 1000;
+const restingInterval = 650;
 const activeInterval = 250;
 // Leave startup clear before falling back on live controller discovery.
 const startupDelay = 12000;
@@ -24,6 +25,7 @@ const maxNetworkPoints = 800;
 const relayClass = "BP_RouteSync";
 // Reuse the empty result to skip unnecessary scanner redraws.
 const emptyRoute = { near: [], far: [] };
+const emptyPayload = "[[],[]]";
 
 let active = null;
 let game = null;
@@ -31,6 +33,7 @@ let statics = null;
 let lastError = "";
 let timer;
 let coarseUnavailableLogged = false;
+let extractionOnly;
 
 /** Identify the live mission and, during extraction, its escape transport. */
 function mission() {
@@ -75,7 +78,7 @@ function readRoute(preview) {
   const count = GetProperty(bridge, "RouteCount");
   const state = GetProperty(bridge, "RouteState");
   if (state < 0) throw new Error("Could not read the reflected Molly path");
-  if (state !== moving || count < 1 || count > 16) return emptyRoute;
+  if (state !== moving || count < 2 || count > 16) return emptyRoute;
   const base = GetProperty(bridge, "RouteBase");
   if (!isVector(base)) return emptyRoute;
   const points = [];
@@ -98,6 +101,7 @@ function encodeRoute({near, far}) {
 
 /** Decode a host snapshot that has already arrived as one replicated string. */
 function decodeRoute(payload) {
+  if (payload === emptyPayload) return emptyRoute;
   const [near, far] = JSON.parse(payload);
   if (!Array.isArray(near) || !Array.isArray(far) || near.length > 16 || far.length > maxNetworkPoints) return null;
   const unpack = points => points.map(([X, Y, Z]) => ({X, Y, Z}));
@@ -130,7 +134,7 @@ function currentRoute(preview, player) {
   }
   const route = readRoute(preview);
   if (preview.authority && name(preview.relay)) {
-    const payload = encodeRoute(route);
+    const payload = route === emptyRoute ? emptyPayload : encodeRoute(route);
     if (payload !== preview.networkPayload) {
       call(preview.relay, "SetRouteSnapshot", payload);
       preview.networkPayload = payload;
@@ -149,7 +153,7 @@ function clear() {
   }
   if (!previous?.bridge || name(previous.bridge) !== previous.bridgeName) return;
   try {
-    previous.presentation.detach();
+    previous.presentation?.detach();
   } finally {
     call(previous.bridge, "K2_DestroyActor");
   }
@@ -165,9 +169,13 @@ function update() {
     return outsideMissionInterval;
   }
   if (active && (active.stateAddress !== peer.stateAddress || active.stateName !== peer.stateName)) active = null;
-  if (active && (active.podName !== peer.podName || (!active.finished &&
-    (name(active.molly) !== active.mollyName || name(active.bridge) !== active.bridgeName)))) clear();
-  if (!peer.podName || active?.finished) return idleInterval;
+  if (active?.finished) {
+    if (active.podName === peer.podName) return idleInterval;
+    active = null;
+  }
+  // Keep the same watcher when the escape pod arrives. The first return request
+  // may already have been submitted by the time this timer sees the pod.
+  if (active && (name(active.molly) !== active.mollyName || name(active.bridge) !== active.bridgeName)) clear();
 
   let molly = active?.molly;
   if (!molly) {
@@ -177,7 +185,7 @@ function update() {
   }
   const mollyName = name(molly);
   if (!mollyName) return idleInterval;
-  if (name(call(molly, "GetAttachParentActor")) === peer.podName) {
+  if (peer.podName && name(call(molly, "GetAttachParentActor")) === peer.podName) {
     try {
       clear();
     } finally {
@@ -188,16 +196,17 @@ function update() {
   }
   if (!active) {
     const system = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary");
+    extractionOnly ??= /(?:^|\s)-MollyExtractionOnly(?:\s|$)/i.test(CallFunction(system, "GetCommandLine"));
     const authority = call(system, "IsServer", peer.player);
     const bridge = spawnRouteActor(peer.player, "BP_RoutePreview");
     try {
       SetProperty(bridge, "SourceMolly", molly);
       SetProperty(bridge, "RouteState", -3);
       SetProperty(bridge, "CaptureCoarse", authority ? 1 : 0);
-      active = { bridge, bridgeName: name(bridge), authority, molly, mollyName, podName: peer.podName,
-        stateName: peer.stateName, stateAddress: peer.stateAddress, presentation: makePresentation(bridge),
+      active = { bridge, bridgeName: name(bridge), authority, molly, mollyName,
+        stateName: peer.stateName, stateAddress: peer.stateAddress,
         coarseRevision: -1, coarsePoints: [], coarseJoin: 0, sawRoute: false };
-      print("[MollyRoutePreview] Extraction preview initialized");
+      print("[MollyRoutePreview] Preview initialized for " + (extractionOnly ? "extraction" : "all movement"));
     } catch (error) {
       if (name(bridge)) call(bridge, "K2_DestroyActor");
       throw error;
@@ -207,17 +216,27 @@ function update() {
       catch (error) { print("[MollyRoutePreview] Could not start the network preview: " + String(error)); }
     }
   }
-  const route = currentRoute(active, peer.player);
-  if (route.near.length >= 2 && !active.sawRoute) {
+  // The launch option is local. A listen host still supplies both layers to guests.
+  const visible = !extractionOnly || !!peer.podName;
+  const route = visible || active.authority ? currentRoute(active, peer.player) : emptyRoute;
+  const walking = route.near.length >= 2;
+  const interval = walking || peer.podName ? activeInterval : restingInterval;
+  if (!visible) {
+    if (active.renderedRoute) active.presentation.detach();
+    active.renderedRoute = null;
+    return interval;
+  }
+  active.presentation ??= makePresentation(active.bridge);
+  if (walking && !active.sawRoute) {
     active.sawRoute = true;
     print("[MollyRoutePreview] Received a moving route");
   }
-  if (route.near.length < 2) active.presentation.prepare();
+  if (!walking) active.presentation.prepare();
   if (route !== active.renderedRoute) {
     active.presentation.render(geometry(route.near, route.far));
     active.renderedRoute = route;
   }
-  return activeInterval;
+  return interval;
 }
 
 /** Keep errors local to the preview and retry safely when the required objects return. */
