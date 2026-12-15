@@ -5,6 +5,10 @@
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Actor.h"
+#include "Kismet/GameplayStatics.h"
+#include "Kismet/KismetMathLibrary.h"
+#include "K2Node_CallFunction.h"
+#include "K2Node_IfThenElse.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "K2Node_FunctionEntry.h"
@@ -118,6 +122,71 @@ UStaticMesh* MakeMesh(const TCHAR* Name, UMaterial* Material)
     return Asset->BuildFromMeshDescriptions(LodMeshes, Params) ? Asset : nullptr;
 }
 
+UEdGraph* RouteFunction(UBlueprint* BP, FName Name);
+
+// Test the thread in the same ProcessEvent that creates the object. Separate
+// dispatcher calls can be serviced by different threads, even within one frame.
+void MakeFactory(UBlueprint* BP, bool Strip)
+{
+    auto* Graph = RouteFunction(BP, Strip ? TEXT("TryAddRouteStrip") : TEXT("TrySpawnRouteActor"));
+    TArray<UK2Node_FunctionEntry*> Entries;
+    Graph->GetNodesOfClass(Entries);
+    auto* Entry = Entries[0];
+    FEdGraphPinType Flag;
+    Flag.PinCategory = UEdGraphSchema_K2::PC_Boolean;
+    auto* Allowed = Entry->CreateUserDefinedPin(TEXT("OnGameThread"), Flag, EGPD_Output);
+    FEdGraphPinType Object;
+    Object.PinCategory = UEdGraphSchema_K2::PC_Object;
+    Object.PinSubCategoryObject = UObject::StaticClass();
+    auto* World = Strip ? nullptr : Entry->CreateUserDefinedPin(TEXT("ContextObject"), Object, EGPD_Output);
+    FEdGraphPinType Class;
+    Class.PinCategory = UEdGraphSchema_K2::PC_Class;
+    Class.PinSubCategoryObject = Strip ? UActorComponent::StaticClass() : AActor::StaticClass();
+    auto* Type = Entry->CreateUserDefinedPin(TEXT("ObjectType"), Class, EGPD_Output);
+    auto* Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entry);
+    auto* Out = Result->CreateUserDefinedPin(UEdGraphSchema_K2::PN_ReturnValue, Object, EGPD_Input);
+    FGraphNodeCreator<UK2Node_IfThenElse> BranchBuilder(*Graph);
+    auto* Branch = BranchBuilder.CreateNode();
+    BranchBuilder.Finalize();
+    Entry->FindPinChecked(UEdGraphSchema_K2::PN_Then)->BreakAllPinLinks();
+    Entry->FindPinChecked(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(Branch->GetExecPin());
+    Allowed->MakeLinkTo(Branch->GetConditionPin());
+
+    auto Call = [Graph](UClass* Owner, const TCHAR* Name)
+    {
+        FGraphNodeCreator<UK2Node_CallFunction> Builder(*Graph);
+        auto* Node = Builder.CreateNode();
+        Node->SetFromFunction(Owner->FindFunctionByName(Name));
+        Builder.Finalize();
+        return Node;
+    };
+    auto* Create = Strip ? Call(AActor::StaticClass(), TEXT("AddComponentByClass"))
+                         : Call(UGameplayStatics::StaticClass(), TEXT("BeginDeferredActorSpawnFromClass"));
+    auto* Identity = Call(UKismetMathLibrary::StaticClass(), TEXT("MakeTransform"));
+    Identity->FindPinChecked(TEXT("Scale"))->DefaultValue = TEXT("1,1,1");
+    Identity->GetReturnValuePin()->MakeLinkTo(Create->FindPinChecked(Strip ? TEXT("RelativeTransform") : TEXT("SpawnTransform")));
+    Branch->GetThenPin()->MakeLinkTo(Create->GetExecPin());
+    Type->MakeLinkTo(Create->FindPinChecked(Strip ? TEXT("Class") : TEXT("ActorClass")));
+    if (Strip)
+    {
+        // The caller configures scanner visibility before registration.
+        Create->FindPinChecked(TEXT("bManualAttachment"))->DefaultValue = TEXT("true");
+        Create->FindPinChecked(TEXT("bDeferredFinish"))->DefaultValue = TEXT("true");
+    }
+    else
+    {
+        World->MakeLinkTo(Create->FindPinChecked(TEXT("WorldContextObject")));
+        Create->FindPinChecked(TEXT("CollisionHandlingOverride"))->DefaultValue = TEXT("AlwaysSpawn");
+        auto* Finish = Call(UGameplayStatics::StaticClass(), TEXT("FinishSpawningActor"));
+        Identity->GetReturnValuePin()->MakeLinkTo(Finish->FindPinChecked(TEXT("SpawnTransform")));
+        Create->GetThenPin()->MakeLinkTo(Finish->GetExecPin());
+        Create->GetReturnValuePin()->MakeLinkTo(Finish->FindPinChecked(TEXT("Actor")));
+        Create = Finish;
+    }
+    Create->GetThenPin()->MakeLinkTo(Result->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+    Create->GetReturnValuePin()->MakeLinkTo(Out);
+}
+
 // Give the loader a local actor and a reflected snapshot without a game class override.
 UBlueprint* MakeBridge()
 {
@@ -148,12 +217,14 @@ UBlueprint* MakeBridge()
     auto* Sample = FBlueprintEditorUtils::CreateNewGraph(BP, TEXT("ReadMollyRoute"),
         UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
     FBlueprintEditorUtils::AddFunctionGraph<UFunction>(BP, Sample, true, nullptr);
+    MakeFactory(BP, false);
+    MakeFactory(BP, true);
     FKismetEditorUtilities::CompileBlueprint(BP);
     return BP->Status == BS_Error ? nullptr : BP;
 }
 
 // Add a simple function graph that the loader can dispatch on the game thread.
-UEdGraph* RelayFunction(UBlueprint* BP, FName Name)
+UEdGraph* RouteFunction(UBlueprint* BP, FName Name)
 {
     auto* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, Name, UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
     FBlueprintEditorUtils::AddFunctionGraph<UFunction>(BP, Graph, true, nullptr);
@@ -173,7 +244,7 @@ UBlueprint* MakeRelay()
     BP->NewVariables.Last().PropertyFlags |= CPF_Net;
     FKismetEditorUtilities::CompileBlueprint(BP);
 
-    auto* Write = RelayFunction(BP, TEXT("SetRouteSnapshot"));
+    auto* Write = RouteFunction(BP, TEXT("SetRouteSnapshot"));
     TArray<UK2Node_FunctionEntry*> Entries;
     Write->GetNodesOfClass(Entries);
     auto* WriteEntry = Entries[0];
@@ -185,7 +256,7 @@ UBlueprint* MakeRelay()
     WriteEntry->FindPinChecked(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(Setter->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
     Value->MakeLinkTo(Setter->FindPinChecked(Field));
 
-    auto* Read = RelayFunction(BP, TEXT("GetRouteSnapshot"));
+    auto* Read = RouteFunction(BP, TEXT("GetRouteSnapshot"));
     Entries.Reset();
     Read->GetNodesOfClass(Entries);
     auto* Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entries[0]);

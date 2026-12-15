@@ -15,6 +15,6 @@ Install the same version on the host and guests for the full multiplayer preview
 
 ## Build
 
-Run `pwsh -File scripts/Build.ps1` with Unreal Engine 4.27.2, MSVC x64, and the Windows SDK installed. The output is `dist/MollyRoutePreview-1.3.0.zip`. To build in a standalone checkout, keep its parent directory writable for the build intermediates.
+Run `pwsh -File scripts/Build.ps1` with Unreal Engine 4.27.2, MSVC x64, and the Windows SDK installed. The output is `dist/MollyRoutePreview-1.4.0.zip`. To build in a standalone checkout, keep its parent directory writable for the build intermediates.
 
 The source and original route assets are available under the MIT license. The bundled MinHook dependency includes its own license notice. [MIT license](LICENSE) · [MinHook notice](third_party/MinHook/LICENSE.txt)

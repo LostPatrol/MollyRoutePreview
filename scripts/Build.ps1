@@ -2,7 +2,7 @@
 #Requires -Version 7.4
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = '1.3.0',
+    [string]$Version = '1.4.0',
     [switch]$PackageOnly
 )
 

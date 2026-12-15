@@ -1,6 +1,7 @@
 // Read Molly's reflected path on the game thread for the owned Blueprint actor.
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -14,7 +15,7 @@ namespace
 struct CallbackOptions
 {
     bool once = false;
-    bool readOnly = true;
+    bool readOnly = false;
     std::wstring owner = L"MollyRoutePreview";
     std::wstring hook = L"ReadMollyRoute";
 };
@@ -59,7 +60,7 @@ struct Reflection
     ObjectName objectName = nullptr;
     ObjectOuter objectOuter = nullptr;
     NameToken nameToken = nullptr;
-    Register registerPost = nullptr;
+    Register registerPre = nullptr;
     Unregister unregister = nullptr;
     route::Reallocate reallocate = nullptr;
 };
@@ -72,6 +73,10 @@ uint64_t readFunctionName = 0;
 uint64_t bridgeClassName = 0;
 uint64_t bridgePackageName = 0;
 uint64_t endPlayName = 0;
+uint64_t tickName = 0;
+uint64_t spawnName = 0;
+uint64_t stripName = 0;
+std::atomic<DWORD> gameThread{0};
 // Delay optional game bindings until a host actually needs a coarse route.
 std::once_flag coarseStart;
 
@@ -103,7 +108,7 @@ bool ResolveReflection()
         Resolve(api.offset, Loader, "?GetOffset_Internal@FProperty@Unreal@RC@@QEBAAEBHXZ") &&
         Resolve(api.width, Loader, "?GetElementSize@FProperty@Unreal@RC@@QEBAAEBHXZ") &&
         Resolve(api.dimension, Loader, "?GetArrayDim@FProperty@Unreal@RC@@QEBAAEBHXZ") &&
-        Resolve(api.registerPost, Loader, "?RegisterProcessEventPostCallback@Hook@Unreal@RC@@YA_KV?$function@$$A6AXAEAV?$TCallbackIterationData@X@Hook@Unreal@RC@@PEAVUObject@34@PEAVUFunction@34@PEAX@Z@std@@UFCallbackOptions@123@@Z") &&
+        Resolve(api.registerPre, Loader, "?RegisterProcessEventPreCallback@Hook@Unreal@RC@@YA_KV?$function@$$A6AXAEAV?$TCallbackIterationData@X@Hook@Unreal@RC@@PEAVUObject@34@PEAVUFunction@34@PEAX@Z@std@@UFCallbackOptions@123@@Z") &&
         Resolve(api.unregister, Loader, "?UnregisterCallback@Hook@Unreal@RC@@YA_N_K@Z");
 }
 
@@ -209,20 +214,37 @@ void Sample(void* Bridge)
 }
 
 // Filter by the function and its owner without looking up any unloaded assets.
-void OnEvent(void*, void* Object, void* Function, void*)
+void OnEvent(void*, void* Object, void* Function, void* Params)
 {
     if (!Object || !Function) return;
     const auto Name = api.nameToken(api.objectName(Function));
+    // Blueprint actor ticks run on the game thread. The dispatcher's generic
+    // ProcessEvent callback can also run on a worker, including during travel.
+    if (Name == tickName && !gameThread.load(std::memory_order_relaxed))
+    {
+        DWORD Unset = 0;
+        gameThread.compare_exchange_strong(Unset, GetCurrentThreadId());
+        return;
+    }
     if (Name == endPlayName)
     {
         route::ForgetBridge(Object);
         return;
     }
-    if (Name != readFunctionName) return;
+    if (Name != readFunctionName && Name != spawnName && Name != stripName) return;
     const void* Class = *api.objectOuter(Function);
     if (!Class || api.nameToken(api.objectName(Class)) != bridgeClassName) return;
     const void* Package = *api.objectOuter(Class);
-    if (Package && api.nameToken(api.objectName(Package)) == bridgePackageName) Sample(Object);
+    if (!Package || api.nameToken(api.objectName(Package)) != bridgePackageName) return;
+    if (Name == readFunctionName) Sample(Object);
+    else if (Params)
+    {
+        // Both owned factory graphs start with an input bool, false by default.
+        // Never create an Async UObject on a worker or alter a stock function.
+        const auto* Flag = StructField(Function, L"OnGameThread");
+        if (Fits(Flag, sizeof(bool), 1, sizeof(bool)))
+            *static_cast<bool*>(Params) = GetCurrentThreadId() == gameThread.load();
+    }
 }
 }
 
@@ -243,7 +265,11 @@ extern "C" __declspec(dllexport) void ue4ssl_mod_on_unreal_init_v1(void*) noexce
             bridgeClassName = InternName(L"BP_RoutePreview_C");
             bridgePackageName = InternName(L"/Game/MollyRoutePreview/BP_RoutePreview");
             endPlayName = InternName(L"ReceiveEndPlay");
-            if (readFunctionName && bridgeClassName && bridgePackageName) callbackId = api.registerPost(OnEvent, {});
+            tickName = InternName(L"ReceiveTick");
+            spawnName = InternName(L"TrySpawnRouteActor");
+            stripName = InternName(L"TryAddRouteStrip");
+            if (readFunctionName && bridgeClassName && bridgePackageName && tickName && spawnName && stripName)
+                callbackId = api.registerPre(OnEvent, {});
             if (callbackId) Resolve(api.reallocate, GetModuleHandleW(L"UE4SSL.dll"),
                 "?Realloc@FMemory@Unreal@RC@@SAPEAXPEAX_KI@Z");
         }

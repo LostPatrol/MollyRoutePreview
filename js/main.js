@@ -1,6 +1,6 @@
 // Show the remaining path of the original full-size Molly on the Terrain Scanner.
 import { add, continuation, geometry, isVector, remaining } from "./geometry.js";
-import { asset, call, makePresentation, name, spawnRouteActor } from "./presentation.js";
+import { call, makePresentation, name, spawnRouteActor } from "./presentation.js";
 
 // Keep the native listener attached between walks, but sample less often at rest.
 const outsideMissionInterval = 2000;
@@ -23,6 +23,7 @@ const playableMap = /(?:^|[/\\.])(LVL_SpaceRig|LVL_Procedural)(?:\.\1)?(?:[?#]|$
 const maxNetworkPoints = 800;
 // The host-only actor forwards an entire route at once through UE property replication.
 const relayClass = "BP_RouteSync";
+const relayPath = "/Game/MollyRoutePreview/" + relayClass + "." + relayClass + "_C";
 // Reuse the empty result to skip unnecessary scanner redraws.
 const emptyRoute = { near: [], far: [] };
 const emptyPayload = "[[],[]]";
@@ -46,6 +47,10 @@ function mission() {
   const playerName = name(player);
   if (!playerName) return null;
   if (!playerName.includes(missionLevel)) return { stateName: "" };
+  // Seamless travel can move the rig controller into the cave before handing
+  // over control. Results also remove the pawn before retiring the old world.
+  if (playerName.startsWith("BP_PlayerController_SpaceRig_C ")) return null;
+  if (!name(GetProperty(player, "Pawn")).includes(missionLevel)) return null;
   statics ??= StaticFindObject("/Script/Engine.Default__GameplayStatics");
   const state = call(statics, "GetGameState", player);
   const stateName = name(state);
@@ -113,7 +118,10 @@ function decodeRoute(payload) {
 function currentRoute(preview, player) {
   if (!preview.authority) {
     if (!name(preview.relay)) {
-      preview.relay = call(statics, "GetActorOfClass", player, asset(relayClass, "BlueprintGeneratedClass"));
+      // Replication loads the relay class when the host supplies it. A guest
+      // with a stock host has no relay and needs only the local fine path.
+      const cls = StaticFindObject(relayPath);
+      if (name(cls)) preview.relay = call(statics, "GetActorOfClass", player, cls);
       preview.networkPayload = "";
     }
     if (name(preview.relay)) {

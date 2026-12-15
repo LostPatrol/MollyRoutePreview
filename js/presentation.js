@@ -12,8 +12,6 @@ const warmStripCount = 45;
 const stripLength = 100;
 // Lift the map line above the cave surface captured by the scanner.
 const stripLift = 32;
-// Retain one rooted wrapper per owned asset for the lifetime of the script.
-const ownedAssets = new Map();
 
 /** Identify the live object without keeping raw object addresses. */
 export function name(object) {
@@ -30,9 +28,9 @@ export function call(object, method, ...args) {
   return __umgDispatchSync(object, method, ...args);
 }
 
-/** Load an owned asset from its explicit object path, even without a registry entry. */
-export function asset(shortName, type) {
-  if (ownedAssets.has(shortName)) return ownedAssets.get(shortName);
+/** Resolve assets for the current preview. Live actors and components own their
+ * classes and meshes. A JS wrapper can survive travel after its UObject is gone. */
+function asset(shortName, type) {
   const pkg = "/Game/MollyRoutePreview/" + shortName;
   const objectName = type === "BlueprintGeneratedClass" ? shortName + "_C" : shortName;
   const path = pkg + "." + objectName;
@@ -45,25 +43,30 @@ export function asset(shortName, type) {
     });
   }
   if (!name(loaded)) throw new Error("Could not load " + path);
-  // Keep the owned cooked assets across maps while preview actors remain world-scoped.
-  loaded.AddToRoot();
-  ownedAssets.set(shortName, loaded);
   return loaded;
 }
 
-/** Spawn one local Blueprint actor to own the graphics and path snapshot. */
+/** A dispatch serviced by a worker returns no object. Resubmit the whole
+ * operation, so the test and allocation always run in the same invocation. */
+function create(owner, method, ...args) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const item = call(owner, method, false, ...args);
+    if (name(item)) return item;
+  }
+  throw new Error("Could not create a route object on the game thread: " + method);
+}
+
+/** Use the preview's class default object as a stateless factory. */
 export function spawnRouteActor(player, blueprint) {
-  const statics = StaticFindObject("/Script/Engine.Default__GameplayStatics");
   const cls = asset(blueprint, "BlueprintGeneratedClass");
-  const pending = call(statics, "BeginDeferredActorSpawnFromClass", player, cls, identity, 1, null);
-  if (!name(pending)) throw new Error("Could not spawn the route actor");
-  return call(statics, "FinishSpawningActor", pending, identity);
+  const factory = StaticFindObject("/Game/MollyRoutePreview/BP_RoutePreview.Default__BP_RoutePreview_C");
+  if (!name(factory)) throw new Error("Route preview factory unavailable");
+  return create(factory, "TrySpawnRouteActor", player, cls);
 }
 
 /** Construct a local mesh component and configure it before registration. */
 function component(owner, cls, mesh) {
-  const item = call(owner, "AddComponentByClass", cls, true, identity, true);
-  if (!name(item)) throw new Error("Unable to create a route mesh component");
+  const item = create(owner, "TryAddRouteStrip", cls);
   // Registration may run after the hide request. Start hidden even in that order.
   SetProperty(item, "bVisibleAtBeginPlay", false);
   __umgDispatchAsync(item, "SetStaticMesh", mesh);
