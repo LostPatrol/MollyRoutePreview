@@ -26,6 +26,8 @@ struct Profile
 };
 // Exact FNV-1a hashes cover the x64 unwind spans from each reviewed Steam image.
 constexpr Profile Profiles[]{
+    {"27475788", {0x019acb20, 0x019a5730, 0x03efc2c0, 0x019a2bb0},
+        {0x46a0e857c3b8c6c2ull, 0x14d8ad669c66041eull, 0xb8866641bb68fb08ull, 0x9740d7cb733c4189ull}, 0x06192ac0},
     {"27284476", {0x019acaf0, 0x019a5700, 0x03efc290, 0x019a2b80},
         {0x2407e0656ea4946bull, 0x14d8ad669c66041eull, 0xcdba451505bc413eull, 0x9740d7cb733c4189ull}, 0x06192ac0},
     {"27111607", {0x019ab340, 0x019a3f40, 0x03ef7f10, 0x019a13c0},
